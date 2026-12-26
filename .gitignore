@@ -1,0 +1,13 @@
+build/
+out_mod/
+*.class
+*.jar
+*.csv
+*_score.txt
+*_hookpilot.txt
+*.metadata.json
+test_MouseAim.ini
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

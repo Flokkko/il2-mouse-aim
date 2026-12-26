@@ -1,0 +1,952 @@
+package wt;
+
+import java.io.FileWriter;
+import java.io.PrintWriter;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+
+import com.maddox.JGP.Point3d;
+import com.maddox.JGP.Vector3d;
+import com.maddox.il2.ai.World;
+import com.maddox.il2.engine.Actor;
+import com.maddox.il2.engine.Orient;
+import com.maddox.il2.fm.FlightModel;
+import com.maddox.il2.fm.FlightModelMain;
+import com.maddox.il2.game.Main3D;
+import com.maddox.il2.objects.air.Aircraft;
+import com.maddox.rts.Time;
+
+/**
+ * 3D Mouse Aim Master Controller for IL-2 Sturmovik 1946 (Java 1.3.1 compatible).
+ *
+ * Entry points invoked from surgical hooks in Main3D and FlightModelMain:
+ *   - WTBridge -> onPreRenderHUD(Main3D)
+ *   - WTBridge -> onRenderHUD(Main3D)
+ *   - WTBridge -> onFlightTick(FlightModelMain, float)
+ */
+public class WTMouseAim {
+    private static WTMouseAim instance = null;
+
+    public final WTConfig cfg = new WTConfig();
+    private final WTInstructor instructor = new WTInstructor();
+    private final WTCameraHook cameraHook;
+    private final WTHud hud = new WTHud();
+    private final WTAutoTest autoTest = new WTAutoTest();
+    private final double[] autoTestAngles = new double[2];
+
+    private boolean initialized = false;
+    private boolean disposed = false;
+    private boolean mouseListenerRegistered = false;
+    private boolean kbListenerRegistered = false;
+    private boolean enabled = true;
+
+    // 3D world-space aim angles (radians):
+    // aimAz: 0 = +X (East), +pi/2 = +Y (North), -pi/2 = -Y (South)
+    // aimPitch: [-88 deg .. +88 deg]
+    private double aimAz = 0.0;
+    private double aimPitch = 0.0;
+    private final Vector3d aimDir = new Vector3d(1.0, 0.0, 0.0);
+
+    // Free look state
+    private boolean freeLookHeld = false;
+    private double freeAz = 0.0;
+    private double freePitch = 0.0;
+
+    // Zoom state
+    private boolean zoomActive = false;
+    private float currentFOV = 75.0f;
+    private long lastFrameRealTime = 0L;
+
+    // Fire / throttle state
+    private boolean lmbHeld = false;
+    private float pendingThrottleDelta = 0.0f;
+
+    // Manual override keys
+    private boolean keyPitchDown = false;
+    private boolean keyPitchUp = false;
+    private boolean keyRollLeft = false;
+    private boolean keyRollRight = false;
+    private boolean keyYawLeft = false;
+    private boolean keyYawRight = false;
+
+    // Track current player aircraft & camera hook attachment
+    private Aircraft lastPlayer = null;
+    private FlightModelMain lastSyncedFM = null;
+    private boolean cameraAttached = false;
+    private boolean inCockpitView = false;
+    private boolean cockpitMouseLocked = false;
+    private boolean prevFreeLookInCockpit = false;
+    private boolean hookPilotLookedUp = false;
+    private Object hookPilotCurrent = null;
+    private Method hookPilotUseMouseM = null;
+    private Method hookPilotResetM = null;
+    private Method hookPilotViewSetM = null;
+    private Method hookPilotDoAimM = null;
+    private double f1HeadAzDeg = 0.0;
+    private double f1HeadElDeg = 0.0;
+    private double f1FreeAzDeg = 0.0;
+    private double f1FreeElDeg = 0.0;
+    private final Vector3d f1CamLeft = new Vector3d(0.0, 1.0, 0.0);
+    private final Vector3d f1CamUp = new Vector3d(0.0, 0.0, 1.0);
+    private final Point3d tmpCamPt = new Point3d();
+    private final Orient tmpCamOr = new Orient();
+
+    // Dynamic F2 camera FOV effect states
+    private float prevSpeedKmh = -1.0f;
+    private float filtAccelKmhS = 0.0f;
+    private float filtDynamicFOV = 0.0f;
+    private double gunPulsePhase = 0.0;
+
+    // HUD toast state
+    private String statusToast = null;
+    private long toastEndTime = 0L;
+
+    // 10Hz debug telemetry logger
+    private PrintWriter debugLog = null;
+    private long debugStartTime = 0L;
+    private long lastDebugLogTime = 0L;
+    private int debugLineCount = 0;
+
+    // Scratch vectors
+    private final Vector3d tmpC0 = new Vector3d();
+    private final Vector3d tmpC1 = new Vector3d();
+    private final Vector3d tmpC2 = new Vector3d();
+    private final Vector3d tmpFwd = new Vector3d();
+    private final Point3d zeroPt = new Point3d();
+    private final Orient zeroOr = new Orient();
+
+    private WTMouseAim() {
+        this.cameraHook = new WTCameraHook(this);
+    }
+
+    public static synchronized WTMouseAim get() {
+        if (instance == null) {
+            instance = new WTMouseAim();
+            instance.init();
+        }
+        return instance;
+    }
+
+    // Static reflection-friendly entry points called by Main3D / FlightModelMain bridge
+    public static void preRenderHUD(Object main3dObj) {
+        try {
+            if (main3dObj instanceof Main3D) {
+                get().onPreRenderHUD((Main3D) main3dObj);
+            }
+        } catch (Throwable t) {
+            logOnce("preRenderHUD error", t);
+        }
+    }
+
+    public static void renderHUD(Object main3dObj) {
+        try {
+            if (main3dObj instanceof Main3D) {
+                get().onRenderHUD((Main3D) main3dObj);
+            }
+        } catch (Throwable t) {
+            logOnce("renderHUD error", t);
+        }
+    }
+
+    public static void flightTick(Object fmObj, float dt) {
+        try {
+            if (fmObj instanceof FlightModelMain) {
+                get().onFlightTick((FlightModelMain) fmObj, dt);
+            }
+        } catch (Throwable t) {
+            logOnce("flightTick error", t);
+        }
+    }
+
+    public static void shutdown() {
+        try {
+            if (instance != null) {
+                instance.onShutdown();
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private void onShutdown() {
+        disposed = true;
+        clearManualKeys();
+        lmbHeld = false;
+        zoomActive = false;
+        freeLookHeld = false;
+        if (cockpitMouseLocked) {
+            setCockpitHookMouse(true, false);
+            cockpitMouseLocked = false;
+        }
+        WTLabelsBridge.shutdown();
+        if (debugLog != null) {
+            try {
+                debugLog.flush();
+                debugLog.close();
+            } catch (Throwable ignore) {}
+            debugLog = null;
+        }
+        System.out.println("[WTMouseAim] Previous instance shut down for hot-reload.");
+    }
+
+    private void init() {
+        if (initialized) return;
+        initialized = true;
+        cfg.loadOrCreate("MouseAim.ini");
+        enabled = cfg.enabledByDefault;
+        currentFOV = cfg.normalFOV;
+        System.out.println(enabled
+            ? "[WTMouseAim] Initialized 3D Mouse Aim Mod (enabled=true)"
+            : "[WTMouseAim] Initialized 3D Mouse Aim Mod (enabled=false)");
+    }
+
+    private void ensureListeners() {
+        ClassLoader cl = this.getClass().getClassLoader();
+        Class msgAddCls = null;
+        Method postM = null;
+        try {
+            msgAddCls = Class.forName("com.maddox.rts.MsgAddListener");
+            postM = findPostMethod(msgAddCls);
+        } catch (Throwable t) {
+            logOnce("MsgAddListener lookup error", t);
+            return;
+        }
+        if (postM == null) return;
+
+        // 1. Register Mouse listener independently
+        if (!mouseListenerRegistered) {
+            try {
+                Class mouseCls = Class.forName("com.maddox.rts.Mouse");
+                Class mouseListenerCls = Class.forName("com.maddox.rts.MsgMouseListener");
+                Method mouseAdapterM = mouseCls.getMethod("adapter", new Class[0]);
+                Object mouseAdapter = mouseAdapterM.invoke(null, new Object[0]);
+                if (mouseAdapter != null) {
+                    Object mouseProxy = Proxy.newProxyInstance(
+                        cl,
+                        new Class[] { mouseListenerCls },
+                        new InvocationHandler() {
+                            public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                String m = method.getName();
+                                if ("equals".equals(m)) return (args != null && args.length == 1 && proxy == args[0]) ? Boolean.TRUE : Boolean.FALSE;
+                                if ("hashCode".equals(m)) return new Integer(System.identityHashCode(proxy));
+                                if ("toString".equals(m)) return "WTMouseProxy";
+                                handleMouseEvent(m, args);
+                                return null;
+                            }
+                        }
+                    );
+                    postM.invoke(null, new Object[] { new Integer(0), mouseAdapter, mouseProxy, null });
+                    mouseListenerRegistered = true;
+                    System.out.println("[WTMouseAim] Registered MsgMouseListener on Mouse.adapter().");
+                }
+            } catch (Throwable t) {
+                logOnce("mouseListener error", t);
+            }
+        }
+
+        // 2. Register Keyboard listener independently
+        if (!kbListenerRegistered) {
+            try {
+                Class kbCls = Class.forName("com.maddox.rts.Keyboard");
+                Class kbListenerCls = Class.forName("com.maddox.rts.MsgKeyboardListener");
+                Method kbAdapterM = kbCls.getMethod("adapter", new Class[0]);
+                Object kbAdapter = kbAdapterM.invoke(null, new Object[0]);
+                if (kbAdapter != null) {
+                    Object kbProxy = Proxy.newProxyInstance(
+                        cl,
+                        new Class[] { kbListenerCls },
+                        new InvocationHandler() {
+                            public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                String m = method.getName();
+                                if ("equals".equals(m)) return (args != null && args.length == 1 && proxy == args[0]) ? Boolean.TRUE : Boolean.FALSE;
+                                if ("hashCode".equals(m)) return new Integer(System.identityHashCode(proxy));
+                                if ("toString".equals(m)) return "WTKeyboardProxy";
+                                handleKeyboardEvent(m, args);
+                                return null;
+                            }
+                        }
+                    );
+                    postM.invoke(null, new Object[] { new Integer(0), kbAdapter, kbProxy, null });
+                    kbListenerRegistered = true;
+                    System.out.println("[WTMouseAim] Registered MsgKeyboardListener on Keyboard.adapter().");
+                }
+            } catch (Throwable t) {
+                logOnce("kbListener error", t);
+            }
+        }
+    }
+
+    private static Method findPostMethod(Class msgAddCls) {
+        Method[] methods = msgAddCls.getMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if ("post".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                Class[] p = m.getParameterTypes();
+                if (p[0] == Integer.TYPE) {
+                    return m;
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isInActiveFlight() {
+        try {
+            if (Time.isPaused()) return false;
+            Aircraft player = World.getPlayerAircraft();
+            if (player == null || !Actor.isValid(player)) return false;
+            FlightModel fm = World.getPlayerFM();
+            if (fm == null || fm.CT == null || fm.isReadyToDie()) return false;
+            Main3D m3d = Main3D.cur3D();
+            if (m3d == null) return false;
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void handleMouseEvent(String name, Object[] args) {
+        if (disposed || !isInActiveFlight() || args == null) return;
+
+        if ("msgMouseMove".equals(name) && enabled && args.length >= 2) {
+            int dx = ((Integer) args[0]).intValue();
+            int dy = ((Integer) args[1]).intValue();
+            int dz = (args.length >= 3 && args[2] instanceof Integer) ? ((Integer) args[2]).intValue() : 0;
+
+            double scale = zoomActive ? (double) cfg.zoomSensScale : 1.0;
+            double sx = Math.toRadians((double) cfg.mouseSensX) * scale;
+            double sy = Math.toRadians((double) cfg.mouseSensY) * scale;
+            if (cfg.invertMouseY) sy = -sy;
+
+            // IL-2 right-handed world (+X East, +Y North, +Z Up):
+            // In F2 (horizon-level) view: mouse RIGHT decreases azimuth, mouse UP increases pitch.
+            // In F1 (cockpit) view: rotate aimDir in the F1 camera's rolled screen frame!
+            if (freeLookHeld) {
+                if (inCockpitView) {
+                    // Direct high-sensitivity F1 cockpit free-look (+az = right, +el = up)
+                    double f1s = (double) cfg.f1FreeLookSens * scale;
+                    double f1sy = cfg.invertMouseY ? -f1s : f1s;
+                    f1FreeAzDeg = clamp(f1FreeAzDeg + (double) dx * f1s, -155.0, 155.0);
+                    f1FreeElDeg = clamp(f1FreeElDeg + (double) dy * f1sy, -45.0, 85.0);
+                } else {
+                    freeAz = wrapAngle(freeAz - (double) dx * sx);
+                    freePitch = clamp(freePitch + (double) dy * sy, -1.52, 1.52);
+                }
+            } else if (inCockpitView) {
+                if (dx != 0) {
+                    rotateAroundAxis(aimDir, f1CamUp, -(double) dx * sx);
+                }
+                if (dy != 0) {
+                    rotateAroundAxis(aimDir, f1CamLeft, -(double) dy * sy);
+                }
+                double len = Math.sqrt(aimDir.x * aimDir.x + aimDir.y * aimDir.y + aimDir.z * aimDir.z);
+                if (len > 1e-9) {
+                    aimDir.x /= len;
+                    aimDir.y /= len;
+                    aimDir.z /= len;
+                }
+                aimAz = Math.atan2(aimDir.y, aimDir.x);
+                aimPitch = Math.asin(clamp(aimDir.z, -0.999, 0.999));
+            } else {
+                aimAz = wrapAngle(aimAz - (double) dx * sx);
+                aimPitch = clamp(aimPitch + (double) dy * sy, -1.52, 1.52);
+                updateAimDirVector();
+            }
+
+            if (dz != 0 && cfg.scrollThrottle) {
+                float step = cfg.scrollThrottleStep;
+                pendingThrottleDelta += (dz > 0) ? step : -step;
+            }
+        } else if ("msgMouseButton".equals(name) && args.length >= 2) {
+            int btn = ((Integer) args[0]).intValue();
+            boolean pressed = ((Boolean) args[1]).booleanValue();
+            if (btn == 2 && pressed && isInActiveFlight()) {
+                enabled = !enabled;
+                if (enabled) {
+                    syncAimToPlayer();
+                    showToast("MOUSE AIM: ON", 2000L);
+                } else {
+                    clearManualKeys();
+                    lmbHeld = false;
+                    zoomActive = false;
+                    freeLookHeld = false;
+                    showToast("MOUSE AIM: OFF", 2000L);
+                }
+                return;
+            }
+            if (enabled && btn == 0 && cfg.autoFireOnLMB) {
+                lmbHeld = pressed;
+            }
+        }
+    }
+
+    private void handleKeyboardEvent(String name, Object[] args) {
+        if (disposed || args == null || args.length < 2) return;
+        if (!"msgKeyboardKey".equals(name)) return;
+        int key = ((Integer) args[0]).intValue();
+        boolean pressed = ((Boolean) args[1]).booleanValue();
+
+        if (!enabled) return;
+
+        if (key == cfg.freeLookKey) {
+            if (pressed && !freeLookHeld) {
+                freeAz = aimAz;
+                freePitch = aimPitch;
+            }
+            freeLookHeld = pressed;
+        } else if (key == cfg.zoomKey) {
+            if (cfg.zoomToggle) {
+                if (pressed) zoomActive = !zoomActive;
+            } else {
+                zoomActive = pressed;
+            }
+        } else if (key == cfg.pitchDownKey) {
+            keyPitchDown = pressed;
+        } else if (key == cfg.pitchUpKey) {
+            keyPitchUp = pressed;
+        } else if (key == cfg.rollLeftKey) {
+            keyRollLeft = pressed;
+        } else if (key == cfg.rollRightKey) {
+            keyRollRight = pressed;
+        } else if (key == cfg.yawLeftKey) {
+            keyYawLeft = pressed;
+        } else if (key == cfg.yawRightKey) {
+            keyYawRight = pressed;
+        }
+    }
+
+    private void clearManualKeys() {
+        keyPitchDown = false;
+        keyPitchUp = false;
+        keyRollLeft = false;
+        keyRollRight = false;
+        keyYawLeft = false;
+        keyYawRight = false;
+    }
+
+    private void syncAimToPlayer() {
+        FlightModel fm = World.getPlayerFM();
+        if (fm != null && fm.Or != null) {
+            tmpC0.set(1.0, 0.0, 0.0);
+            tmpC1.set(0.0, 1.0, 0.0);
+            tmpC2.set(0.0, 0.0, 1.0);
+            fm.Or.transformInv(tmpC0);
+            fm.Or.transformInv(tmpC1);
+            fm.Or.transformInv(tmpC2);
+            tmpFwd.set(tmpC0.x, tmpC1.x, tmpC2.x);
+            double len = Math.sqrt(tmpFwd.x * tmpFwd.x + tmpFwd.y * tmpFwd.y + tmpFwd.z * tmpFwd.z);
+            if (len > 1e-6) {
+                tmpFwd.x /= len;
+                tmpFwd.y /= len;
+                tmpFwd.z /= len;
+            }
+            aimAz = Math.atan2(tmpFwd.y, tmpFwd.x);
+            aimPitch = Math.asin(clamp(tmpFwd.z, -0.999, 0.999));
+            updateAimDirVector();
+            cameraHook.resetToDirection(aimDir);
+            instructor.reset();
+        }
+    }
+
+    private void updateAimDirVector() {
+        double cp = Math.cos(aimPitch);
+        aimDir.set(Math.cos(aimAz) * cp, Math.sin(aimAz) * cp, Math.sin(aimPitch));
+    }
+
+    public boolean isFreeLookActive() {
+        return freeLookHeld;
+    }
+
+    public boolean isZoomActive() {
+        return zoomActive;
+    }
+
+    public float getFilteredAccelKmhS() {
+        return filtAccelKmhS;
+    }
+
+    public boolean isGunsFiring() {
+        if (lmbHeld) return true;
+        FlightModel fm = World.getPlayerFM();
+        if (fm != null && fm.CT != null && fm.CT.WeaponControl != null) {
+            if ((fm.CT.WeaponControl.length > 0 && fm.CT.WeaponControl[0])
+                || (fm.CT.WeaponControl.length > 1 && fm.CT.WeaponControl[1])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void getCameraTargetDir(Vector3d out) {
+        if (freeLookHeld) {
+            double cp = Math.cos(freePitch);
+            out.set(Math.cos(freeAz) * cp, Math.sin(freeAz) * cp, Math.sin(freePitch));
+        } else {
+            out.set(aimDir);
+        }
+    }
+
+    private void onPreRenderHUD(Main3D main3d) {
+        ensureListeners();
+
+        Aircraft player = World.getPlayerAircraft();
+        if (player != lastPlayer) {
+            lastPlayer = player;
+            cameraAttached = false;
+            clearManualKeys();
+            lmbHeld = false;
+            zoomActive = false;
+            freeLookHeld = false;
+            if (player != null && enabled) {
+                syncAimToPlayer();
+                showToast("MOUSE AIM: ON (MMB to toggle)", 3000L);
+            }
+        }
+
+        boolean wantExternalHook = enabled
+            && player != null
+            && Actor.isValid(player)
+            && main3d.camera3D != null
+            && main3d.camera3D.pos != null
+            && main3d.isViewOutside()
+            && !main3d.isViewPadlock()
+            && main3d.viewActor() == player;
+
+        if (wantExternalHook) {
+            if (!cameraAttached || main3d.camera3D.pos.base() != player) {
+                if (main3d.hookView != null) {
+                    main3d.hookView.use(false);
+                }
+                main3d.camera3D.pos.setRel(zeroPt, zeroOr);
+                main3d.camera3D.pos.changeBase(player, cameraHook, false);
+                main3d.camera3D.pos.resetAsBase();
+                cameraAttached = true;
+            }
+        } else if (cameraAttached) {
+            // Cleanly restore stock HookView if still viewing player outside
+            if (main3d.hookView != null && main3d.camera3D != null && main3d.camera3D.pos != null) {
+                if (main3d.isViewOutside() && !main3d.isViewPadlock() && player != null && main3d.viewActor() == player) {
+                    main3d.hookView.use(true);
+                    main3d.camera3D.pos.setRel(zeroPt, zeroOr);
+                    main3d.camera3D.pos.changeBase(player, main3d.hookView, false);
+                    main3d.camera3D.pos.resetAsBase();
+                }
+            }
+            cameraAttached = false;
+        }
+
+        // F1 Cockpit View: lock HookPilot mouse, track head toward aiming circle, and cache F1 screen axes
+        boolean inCockpit = enabled
+            && player != null
+            && Actor.isValid(player)
+            && !main3d.isViewOutside()
+            && !main3d.isViewPadlock()
+            && main3d.viewActor() == player;
+        inCockpitView = inCockpit;
+
+        long now = Time.real();
+        double dt = (lastFrameRealTime == 0L) ? 0.016 : ((double) (now - lastFrameRealTime) * 0.001);
+        lastFrameRealTime = now;
+        if (dt < 0.0005) dt = 0.0005;
+        if (dt > 0.1) dt = 0.1;
+
+        if (inCockpit) {
+            // Cache current F1 camera left/up vectors so mouse movement matches cockpit roll/pitch!
+            if (main3d.camera3D != null && main3d.camera3D.pos != null) {
+                main3d.camera3D.pos.getAbs(tmpCamPt, tmpCamOr);
+                tmpC0.set(1.0, 0.0, 0.0);
+                tmpC1.set(0.0, 1.0, 0.0);
+                tmpC2.set(0.0, 0.0, 1.0);
+                tmpCamOr.transformInv(tmpC0);
+                tmpCamOr.transformInv(tmpC1);
+                tmpCamOr.transformInv(tmpC2);
+                f1CamLeft.set(tmpC0.y, tmpC1.y, tmpC2.y);
+                f1CamUp.set(tmpC0.z, tmpC1.z, tmpC2.z);
+                normalizeVec(f1CamLeft);
+                normalizeVec(f1CamUp);
+            }
+
+            if (freeLookHeld) {
+                if (!cockpitMouseLocked) {
+                    setCockpitHookMouse(false, false);
+                    setCockpitAimMode(true);
+                    cockpitMouseLocked = true;
+                }
+                if (!prevFreeLookInCockpit) {
+                    f1FreeAzDeg = f1HeadAzDeg;
+                    f1FreeElDeg = f1HeadElDeg;
+                    prevFreeLookInCockpit = true;
+                }
+                // Crisp, smooth exponential interpolation (no sliding/floaty stop)
+                double flAlpha = 1.0 - Math.exp(-(double) cfg.cameraSmoothness * 3.0 * dt);
+                f1HeadAzDeg += (f1FreeAzDeg - f1HeadAzDeg) * flAlpha;
+                f1HeadElDeg += (f1FreeElDeg - f1HeadElDeg) * flAlpha;
+                setCockpitHeadAngles((float) f1HeadAzDeg, (float) f1HeadElDeg);
+            } else {
+                if (!cockpitMouseLocked) {
+                    setCockpitHookMouse(false, true);
+                    setCockpitAimMode(true); // align pilot eye with gunsight (fixes offset Bf-109 Revi!)
+                    cockpitMouseLocked = true;
+                    f1HeadAzDeg = 0.0;
+                    f1HeadElDeg = 0.0;
+                }
+                prevFreeLookInCockpit = false;
+                // Smoothly turn pilot's head toward the aiming circle so it stays in view!
+                FlightModel fm = World.getPlayerFM();
+                if (fm != null && fm.Or != null && !Time.isPaused()) {
+                    tmpC0.set(1.0, 0.0, 0.0);
+                    tmpC1.set(0.0, 1.0, 0.0);
+                    tmpC2.set(0.0, 0.0, 1.0);
+                    fm.Or.transformInv(tmpC0);
+                    fm.Or.transformInv(tmpC1);
+                    fm.Or.transformInv(tmpC2);
+                    double fx = tmpC0.x, fy = tmpC1.x, fz = tmpC2.x;
+                    double lx = tmpC0.y, ly = tmpC1.y, lz = tmpC2.y;
+                    double ux = tmpC0.z, uy = tmpC1.z, uz = tmpC2.z;
+                    double lFwd  = aimDir.x * fx + aimDir.y * fy + aimDir.z * fz;
+                    double lLeft = aimDir.x * lx + aimDir.y * ly + aimDir.z * lz;
+                    double lUp   = aimDir.x * ux + aimDir.y * uy + aimDir.z * uz;
+
+                    // IL-2 HookPilot.setInstantOrient(az, tangage, roll): +az = right, +tangage = up
+                    double relAzDeg = Math.toDegrees(Math.atan2(-lLeft, Math.max(lFwd, 0.05)));
+                    double relElDeg = Math.toDegrees(Math.atan2(lUp, Math.max(lFwd, 0.05)));
+                    double targetAz = clamp(relAzDeg * 0.78, -65.0, 65.0);
+                    double targetEl = clamp(relElDeg * 0.78, -22.0, 50.0);
+
+                    double hAlpha = 1.0 - Math.exp(-12.0 * dt);
+                    f1HeadAzDeg += (targetAz - f1HeadAzDeg) * hAlpha;
+                    f1HeadElDeg += (targetEl - f1HeadElDeg) * hAlpha;
+                    setCockpitHeadAngles((float) f1HeadAzDeg, (float) f1HeadElDeg);
+                }
+            }
+        } else if (cockpitMouseLocked) {
+            setCockpitHookMouse(true, false);
+            cockpitMouseLocked = false;
+            prevFreeLookInCockpit = false;
+            f1HeadAzDeg = 0.0;
+            f1HeadElDeg = 0.0;
+        }
+
+        // Smooth Zoom FOV interpolation (applies to BOTH exterior camera3D AND F1 interior cameraCockpit!)
+
+        if (enabled && player != null && main3d.camera3D != null && !Time.isPaused()) {
+            boolean isOutside = main3d.isViewOutside() && main3d.viewActor() == player;
+            float baseFOV = zoomActive ? cfg.zoomFOV : (isOutside ? cfg.normalFOV : cfg.cockpitFOV);
+            float dynOffset = 0.0f;
+
+            // Speed-only dynamic F2 external camera FOV (airspeed 200..650 km/h -> 0..+speedFOVMax)
+            if (cfg.dynamicF2FOV && isOutside) {
+                FlightModel fm = World.getPlayerFM();
+                if (fm != null && !fm.isReadyToDie()) {
+                    float spd = fm.getSpeedKMH();
+                    float speedOff = cfg.speedFOVMax * smoothstepF(200.0f, 650.0f, spd);
+                    float dAlpha = (float) (1.0 - Math.exp(-5.0 * dt));
+                    filtDynamicFOV += (speedOff - filtDynamicFOV) * dAlpha;
+                    dynOffset = filtDynamicFOV * (zoomActive ? 0.15f : 1.0f);
+                }
+            } else {
+                filtDynamicFOV = 0.0f;
+            }
+
+            float targetFOV = baseFOV + dynOffset;
+            if (targetFOV < 20.0f) targetFOV = 20.0f;
+            if (targetFOV > 130.0f) targetFOV = 130.0f;
+            float alpha = (float) (1.0 - Math.exp(-(double) cfg.zoomSpeed * dt));
+            currentFOV += (targetFOV - currentFOV) * alpha;
+            if (Math.abs(main3d.camera3D.FOV() - currentFOV) > 0.03f) {
+                main3d.camera3D.set(currentFOV);
+            }
+            if (main3d.cameraCockpit != null && Math.abs(main3d.cameraCockpit.FOV() - currentFOV) > 0.03f) {
+                main3d.cameraCockpit.set(currentFOV);
+            }
+        }
+    }
+
+    private void onRenderHUD(Main3D main3d) {
+        Aircraft player = World.getPlayerAircraft();
+        FlightModel fm = World.getPlayerFM();
+        if (player == null || fm == null || fm.isReadyToDie()) return;
+
+        float toastAlpha = 0.0f;
+        if (statusToast != null) {
+            long rem = toastEndTime - Time.real();
+            if (rem > 0L) {
+                toastAlpha = (rem > 600L) ? 1.0f : ((float) rem / 600.0f);
+            } else {
+                statusToast = null;
+            }
+        }
+
+        hud.render(
+            main3d,
+            fm,
+            aimDir,
+            cfg,
+            enabled && main3d.viewActor() == player,
+            freeLookHeld,
+            instructor.stallLimiting,
+            statusToast,
+            toastAlpha
+        );
+
+        // Render separate hot-reloading WTLabels mod (WTLabels/wtlabels.jar)
+        WTLabelsBridge.onRenderHUD(main3d);
+    }
+
+    private void onFlightTick(FlightModelMain fm, float dt) {
+        if (!enabled || fm == null || Time.isPaused()) return;
+        FlightModel playerFM = World.getPlayerFM();
+        if (fm != playerFM) return;
+        if (fm.isReadyToDie()) return;
+
+        // Sync aim direction immediately on first tick of a new mission/aircraft so it never pulls away on spawn
+        if (fm != lastSyncedFM) {
+            lastSyncedFM = fm;
+            syncAimToPlayer();
+        }
+
+        // Automated in-game calibration benchmark (triggered by WTMouseAim/run_test.txt)
+        long nowReal = Time.real();
+        if (autoTest.checkTrigger(nowReal, aimAz, aimPitch, fm.getAltitude(), instructor)) {
+            if (autoTest.step(nowReal, instructor, autoTestAngles)) {
+                aimAz = autoTestAngles[0];
+                aimPitch = autoTestAngles[1];
+                updateAimDirVector();
+            }
+        }
+
+        // Apply scroll-wheel throttle delta
+        if (pendingThrottleDelta != 0.0f && fm.CT != null) {
+            float p = fm.CT.PowerControl + pendingThrottleDelta;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 1.1f) p = 1.1f;
+            fm.CT.PowerControl = p;
+            pendingThrottleDelta = 0.0f;
+        }
+
+        // Apply LMB gun fire
+        if (cfg.autoFireOnLMB && fm.CT != null && fm.CT.WeaponControl != null) {
+            if (fm.CT.WeaponControl.length > 0) fm.CT.WeaponControl[0] = lmbHeld;
+            if (fm.CT.WeaponControl.length > 1) fm.CT.WeaponControl[1] = lmbHeld;
+        }
+
+        // If in Free Look AND aim reticle is out of sight, WASD maneuvers move the aim reticle with the nose
+        if (freeLookHeld && !hud.lastAimVisible && (keyPitchDown || keyPitchUp || keyYawLeft || keyYawRight) && fm.Or != null) {
+            tmpC0.set(1.0, 0.0, 0.0);
+            tmpC1.set(0.0, 1.0, 0.0);
+            tmpC2.set(0.0, 0.0, 1.0);
+            fm.Or.transformInv(tmpC0);
+            fm.Or.transformInv(tmpC1);
+            fm.Or.transformInv(tmpC2);
+            tmpFwd.set(tmpC0.x, tmpC1.x, tmpC2.x);
+            normalizeVec(tmpFwd);
+            aimAz = Math.atan2(tmpFwd.y, tmpFwd.x);
+            aimPitch = Math.asin(clamp(tmpFwd.z, -0.999, 0.999));
+            updateAimDirVector();
+        }
+
+        // Run the Mouse Aim Flight Controller + WASD/QE manual overrides
+        instructor.update(
+            fm,
+            dt,
+            aimDir,
+            cfg,
+            keyPitchDown,
+            keyPitchUp,
+            keyRollLeft,
+            keyRollRight,
+            keyYawLeft,
+            keyYawRight
+        );
+
+        logTelemetry(fm);
+    }
+
+    private void logTelemetry(FlightModelMain fm) {
+        long now = Time.real();
+        if (lastDebugLogTime != 0L && (now - lastDebugLogTime) < 20L) return; // 50 Hz
+        lastDebugLogTime = now;
+        try {
+            if (debugLog == null) {
+                debugLog = new PrintWriter(new FileWriter("WTMouseAim_debug.csv", false));
+                debugStartTime = now;
+                debugLog.println("t,spd_kmh,aoa,aos,aim_az,aim_el,nose_az,nose_el,tot_err,p_err,y_err,r_err,p_rate,y_rate,r_rate,elev,ail,rud,p_i,y_i,r_i,stall");
+                debugLog.flush();
+            }
+            double tSec = (double) (now - debugStartTime) * 0.001;
+            StringBuffer sb = new StringBuffer(192);
+            appendD(sb, tSec, 2); sb.append(',');
+            appendD(sb, (double) fm.getSpeedKMH(), 1); sb.append(',');
+            appendD(sb, (double) fm.getAOA(), 2); sb.append(',');
+            appendD(sb, (double) fm.getAOS(), 2); sb.append(',');
+            appendD(sb, Math.toDegrees(aimAz), 2); sb.append(',');
+            appendD(sb, Math.toDegrees(aimPitch), 2); sb.append(',');
+            appendD(sb, instructor.lastNoseAzDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastNoseElDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastTotalErrDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastPitchErrDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastYawErrDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastRollErrDeg, 2); sb.append(',');
+            appendD(sb, instructor.lastPitchRateDeg, 1); sb.append(',');
+            appendD(sb, instructor.lastYawRateDeg, 1); sb.append(',');
+            appendD(sb, instructor.lastRollRateDeg, 1); sb.append(',');
+            appendD(sb, (double) instructor.lastElevator, 3); sb.append(',');
+            appendD(sb, (double) instructor.lastAileron, 3); sb.append(',');
+            appendD(sb, (double) instructor.lastRudder, 3); sb.append(',');
+            appendD(sb, instructor.lastPitchInteg, 3); sb.append(',');
+            appendD(sb, instructor.lastYawInteg, 3); sb.append(',');
+            appendD(sb, instructor.lastRollInteg, 3); sb.append(',');
+            sb.append(instructor.stallLimiting ? '1' : '0');
+            debugLog.println(sb.toString());
+            debugLineCount++;
+            if ((debugLineCount % 25) == 0) {
+                debugLog.flush();
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void appendD(StringBuffer sb, double v, int decimals) {
+        if (v < 0.0) {
+            sb.append('-');
+            v = -v;
+        }
+        long mult = 1L;
+        for (int i = 0; i < decimals; i++) mult *= 10L;
+        long scaled = Math.round(v * (double) mult);
+        long whole = scaled / mult;
+        long frac = scaled % mult;
+        sb.append(whole);
+        sb.append('.');
+        for (long div = mult / 10L; div >= 1L; div /= 10L) {
+            sb.append((frac / div) % 10L);
+        }
+    }
+
+    private void showToast(String msg, long durationMs) {
+        statusToast = msg;
+        toastEndTime = Time.real() + durationMs;
+    }
+
+    private void ensureHookPilot() throws Exception {
+        if (!hookPilotLookedUp) {
+            hookPilotLookedUp = true;
+            Class hpCls = Class.forName("com.maddox.il2.engine.hotkey.HookPilot");
+            java.lang.reflect.Field curF = hpCls.getField("current");
+            hookPilotCurrent = curF.get(null);
+            try {
+                hookPilotUseMouseM = hpCls.getMethod("useMouse", new Class[] { Boolean.TYPE });
+            } catch (Throwable ignore) {}
+            try {
+                hookPilotResetM = hpCls.getMethod("reset", new Class[0]);
+            } catch (Throwable ignore) {}
+            try {
+                hookPilotDoAimM = hpCls.getMethod("doAim", new Class[] { Boolean.TYPE });
+            } catch (Throwable ignore) {}
+            try {
+                hookPilotViewSetM = hpCls.getMethod("setInstantOrient", new Class[] { Float.TYPE, Float.TYPE, Float.TYPE });
+            } catch (Throwable ignore) {
+                try {
+                    hookPilotViewSetM = hpCls.getMethod("viewSet", new Class[] { Float.TYPE, Float.TYPE, Float.TYPE });
+                } catch (Throwable ignore2) {}
+            }
+        }
+        if (hookPilotCurrent == null) {
+            Class hpCls = Class.forName("com.maddox.il2.engine.hotkey.HookPilot");
+            hookPilotCurrent = hpCls.getField("current").get(null);
+        }
+    }
+
+    private void setCockpitHookMouse(boolean enableMouse, boolean resetHead) {
+        try {
+            ensureHookPilot();
+            if (hookPilotCurrent != null) {
+                if (hookPilotUseMouseM != null) {
+                    hookPilotUseMouseM.invoke(hookPilotCurrent, new Object[] { enableMouse ? Boolean.TRUE : Boolean.FALSE });
+                }
+                if (resetHead && hookPilotResetM != null) {
+                    hookPilotResetM.invoke(hookPilotCurrent, new Object[0]);
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private void setCockpitAimMode(boolean aimOn) {
+        try {
+            ensureHookPilot();
+            if (hookPilotCurrent != null && hookPilotDoAimM != null) {
+                hookPilotDoAimM.invoke(hookPilotCurrent, new Object[] { aimOn ? Boolean.TRUE : Boolean.FALSE });
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private void setCockpitHeadAngles(float azDeg, float elDeg) {
+        try {
+            ensureHookPilot();
+            if (hookPilotCurrent != null && hookPilotViewSetM != null) {
+                hookPilotViewSetM.invoke(hookPilotCurrent, new Object[] { new Float(azDeg), new Float(elDeg), new Float(0.0f) });
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void rotateAroundAxis(Vector3d v, Vector3d axis, double angleRad) {
+        double c = Math.cos(angleRad);
+        double s = Math.sin(angleRad);
+        double omc = 1.0 - c;
+        double kx = axis.x, ky = axis.y, kz = axis.z;
+        double vx = v.x, vy = v.y, vz = v.z;
+        // k x v
+        double cx = ky * vz - kz * vy;
+        double cy = kz * vx - kx * vz;
+        double cz = kx * vy - ky * vx;
+        // k . v
+        double d = kx * vx + ky * vy + kz * vz;
+        v.x = vx * c + cx * s + kx * d * omc;
+        v.y = vy * c + cy * s + ky * d * omc;
+        v.z = vz * c + cz * s + kz * d * omc;
+    }
+
+    private static void normalizeVec(Vector3d v) {
+        double len = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        if (len > 1e-9) {
+            v.x /= len;
+            v.y /= len;
+            v.z /= len;
+        }
+    }
+
+    private static double wrapAngle(double a) {
+        while (a > Math.PI) a -= 2.0 * Math.PI;
+        while (a < -Math.PI) a += 2.0 * Math.PI;
+        return a;
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        if (v < lo) return lo;
+        if (v > hi) return hi;
+        return v;
+    }
+
+    private static float smoothstepF(float edge0, float edge1, float x) {
+        float t = (x - edge0) / (edge1 - edge0);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    private static boolean loggedError = false;
+    private static void logOnce(String msg, Throwable t) {
+        if (!loggedError) {
+            loggedError = true;
+            StringBuffer sb = new StringBuffer();
+            sb.append("[WTMouseAim] ");
+            sb.append(msg);
+            sb.append(": ");
+            sb.append(t.toString());
+            System.out.println(sb.toString());
+            t.printStackTrace();
+        }
+    }
+}
