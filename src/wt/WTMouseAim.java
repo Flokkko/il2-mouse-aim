@@ -47,6 +47,8 @@ public class WTMouseAim {
     private double aimAz = 0.0;
     private double aimPitch = 0.0;
     private final Vector3d aimDir = new Vector3d(1.0, 0.0, 0.0);
+    private final Vector3d aimUp = new Vector3d(0.0, 0.0, 1.0);
+    private final Vector3d aimLeftTmp = new Vector3d(0.0, 1.0, 0.0);
 
     // Free look state
     private boolean freeLookHeld = false;
@@ -60,7 +62,9 @@ public class WTMouseAim {
 
     // Fire / throttle state
     private boolean lmbHeld = false;
-    private float pendingThrottleDelta = 0.0f;
+    private int pendingWheelClicks = 0;
+    private boolean hotKeyExecLookedUp = false;
+    private Method hotKeyExecM = null;
 
     // Manual override keys
     private boolean keyPitchDown = false;
@@ -75,6 +79,12 @@ public class WTMouseAim {
     private FlightModelMain lastSyncedFM = null;
     private boolean cameraAttached = false;
     private boolean inCockpitView = false;
+    private boolean inGunnerSeat = false;
+    private int prevCockpitIdx = -1;
+    private boolean gunnerReflectDone = false;
+    private java.lang.reflect.Field cockpitCurField = null;
+    private Method cockpitCurIndxM = null;
+    private Class cockpitGunnerCls = null;
     private boolean cockpitMouseLocked = false;
     private boolean prevFreeLookInCockpit = false;
     private boolean hookPilotLookedUp = false;
@@ -311,6 +321,15 @@ public class WTMouseAim {
             int dy = ((Integer) args[1]).intValue();
             int dz = (args.length >= 3 && args[2] instanceof Integer) ? ((Integer) args[2]).intValue() : 0;
 
+            if (dz != 0 && cfg.scrollThrottle) {
+                queueScrollThrottle(dz);
+            }
+
+            // In bomber gunner seat: mouse aims the turret, NEVER moves the pilot aim reticle!
+            if (inGunnerSeat) {
+                return;
+            }
+
             double scale = zoomActive ? (double) cfg.zoomSensScale : 1.0;
             double sx = Math.toRadians((double) cfg.mouseSensX) * scale;
             double sy = Math.toRadians((double) cfg.mouseSensY) * scale;
@@ -346,14 +365,29 @@ public class WTMouseAim {
                 aimAz = Math.atan2(aimDir.y, aimDir.x);
                 aimPitch = Math.asin(clamp(aimDir.z, -0.999, 0.999));
             } else {
-                aimAz = wrapAngle(aimAz - (double) dx * sx);
-                aimPitch = clamp(aimPitch + (double) dy * sy, -1.52, 1.52);
-                updateAimDirVector();
-            }
-
-            if (dz != 0 && cfg.scrollThrottle) {
-                float step = cfg.scrollThrottleStep;
-                pendingThrottleDelta += (dz > 0) ? step : -step;
+                // Full 3D gimbal-free F2 aim rotation (wraps smoothly over straight up / straight down!)
+                double lx = aimUp.y * aimDir.z - aimUp.z * aimDir.y;
+                double ly = aimUp.z * aimDir.x - aimUp.x * aimDir.z;
+                double lz = aimUp.x * aimDir.y - aimUp.y * aimDir.x;
+                double lLen = Math.sqrt(lx * lx + ly * ly + lz * lz);
+                if (lLen > 1e-6) {
+                    aimLeftTmp.set(lx / lLen, ly / lLen, lz / lLen);
+                }
+                if (dx != 0) {
+                    rotateAroundAxis(aimDir, aimUp, -(double) dx * sx);
+                }
+                if (dy != 0) {
+                    rotateAroundAxis(aimDir, aimLeftTmp, -(double) dy * sy);
+                    rotateAroundAxis(aimUp, aimLeftTmp, -(double) dy * sy);
+                }
+                normalizeVec(aimDir);
+                double du = aimUp.x * aimDir.x + aimUp.y * aimDir.y + aimUp.z * aimDir.z;
+                aimUp.x -= du * aimDir.x;
+                aimUp.y -= du * aimDir.y;
+                aimUp.z -= du * aimDir.z;
+                normalizeVec(aimUp);
+                aimAz = Math.atan2(aimDir.y, aimDir.x);
+                aimPitch = Math.asin(clamp(aimDir.z, -0.9999, 0.9999));
             }
         } else if ("msgMouseButton".equals(name) && args.length >= 2) {
             int btn = ((Integer) args[0]).intValue();
@@ -372,7 +406,7 @@ public class WTMouseAim {
                 }
                 return;
             }
-            if (enabled && btn == 0 && cfg.autoFireOnLMB) {
+            if (enabled && !inGunnerSeat && btn == 0 && cfg.autoFireOnLMB) {
                 lmbHeld = pressed;
             }
         }
@@ -441,8 +475,21 @@ public class WTMouseAim {
             aimAz = Math.atan2(tmpFwd.y, tmpFwd.x);
             aimPitch = Math.asin(clamp(tmpFwd.z, -0.999, 0.999));
             updateAimDirVector();
+            resetAimUpHorizon();
             cameraHook.resetToDirection(aimDir);
             instructor.reset();
+        }
+    }
+
+    private void resetAimUpHorizon() {
+        double ux = -aimDir.z * aimDir.x;
+        double uy = -aimDir.z * aimDir.y;
+        double uz = 1.0 - aimDir.z * aimDir.z;
+        double len = Math.sqrt(ux * ux + uy * uy + uz * uz);
+        if (len > 1e-4) {
+            aimUp.set(ux / len, uy / len, uz / len);
+        } else {
+            aimUp.set(-Math.cos(aimAz), -Math.sin(aimAz), 0.0);
         }
     }
 
@@ -481,6 +528,26 @@ public class WTMouseAim {
             out.set(Math.cos(freeAz) * cp, Math.sin(freeAz) * cp, Math.sin(freePitch));
         } else {
             out.set(aimDir);
+        }
+    }
+
+    public void getCameraTargetUp(Vector3d out) {
+        if (freeLookHeld) {
+            double cp = Math.cos(freePitch);
+            double fx = Math.cos(freeAz) * cp;
+            double fy = Math.sin(freeAz) * cp;
+            double fz = Math.sin(freePitch);
+            double ux = -fz * fx;
+            double uy = -fz * fy;
+            double uz = 1.0 - fz * fz;
+            double len = Math.sqrt(ux * ux + uy * uy + uz * uz);
+            if (len > 1e-4) {
+                out.set(ux / len, uy / len, uz / len);
+            } else {
+                out.set(0.0, 0.0, 1.0);
+            }
+        } else {
+            out.set(aimUp);
         }
     }
 
@@ -533,13 +600,32 @@ public class WTMouseAim {
             cameraAttached = false;
         }
 
-        // F1 Cockpit View: lock HookPilot mouse, track head toward aiming circle, and cache F1 screen axes
-        boolean inCockpit = enabled
+        // Detect F1 pilot cockpit vs bomber gunner turret seat
+        boolean isOutsideNow = enabled
+            && player != null
+            && Actor.isValid(player)
+            && main3d.isViewOutside()
+            && !main3d.isViewPadlock()
+            && main3d.viewActor() == player;
+        boolean inInternal = enabled
             && player != null
             && Actor.isValid(player)
             && !main3d.isViewOutside()
             && !main3d.isViewPadlock()
             && main3d.viewActor() == player;
+        ensureGunnerReflect();
+        boolean gunnerNow = inInternal && isInGunnerCockpit(main3d);
+        int curIdx = inInternal ? getCockpitIndex(main3d) : -1;
+
+        if (curIdx != prevCockpitIdx) {
+            zoomActive = false; // unzoom automatically on any view switch (F1 / F2 / Gunner)
+        }
+        if (gunnerNow && !inGunnerSeat) {
+            lmbHeld = false; // release pilot gun trigger when entering turret
+        }
+        prevCockpitIdx = curIdx;
+        inGunnerSeat = gunnerNow;
+        boolean inCockpit = inInternal && !gunnerNow;
         inCockpitView = inCockpit;
 
         long now = Time.real();
@@ -626,10 +712,16 @@ public class WTMouseAim {
         }
 
         // Smooth Zoom FOV interpolation (applies to BOTH exterior camera3D AND F1 interior cameraCockpit!)
+        // Keep aimUp aligned with horizon-level camera whenever outside the vertical wrap zone (|pitch| < ~50 deg)
+        if (enabled && !inCockpitView && !freeLookHeld && !Time.isPaused()) {
+            if (Math.abs(aimDir.z) < 0.76) {
+                resetAimUpHorizon();
+            }
+        }
 
         if (enabled && player != null && main3d.camera3D != null && !Time.isPaused()) {
             boolean isOutside = main3d.isViewOutside() && main3d.viewActor() == player;
-            float baseFOV = zoomActive ? cfg.zoomFOV : (isOutside ? cfg.normalFOV : cfg.cockpitFOV);
+            float baseFOV = zoomActive ? cfg.zoomFOV : (isOutside ? cfg.normalFOV : (inGunnerSeat ? cfg.gunnerFOV : cfg.cockpitFOV));
             float dynOffset = 0.0f;
 
             // Speed-only dynamic F2 external camera FOV (airspeed 200..650 km/h -> 0..+speedFOVMax)
@@ -680,12 +772,13 @@ public class WTMouseAim {
             fm,
             aimDir,
             cfg,
-            enabled && main3d.viewActor() == player,
+            enabled && !inGunnerSeat && main3d.viewActor() == player,
             freeLookHeld,
             instructor.stallLimiting,
             statusToast,
             toastAlpha
         );
+
     }
 
     private void onFlightTick(FlightModelMain fm, float dt) {
@@ -710,23 +803,22 @@ public class WTMouseAim {
             }
         }
 
-        // Apply scroll-wheel throttle delta
-        if (pendingThrottleDelta != 0.0f && fm.CT != null) {
-            float p = fm.CT.PowerControl + pendingThrottleDelta;
-            if (p < 0.0f) p = 0.0f;
-            if (p > 1.1f) p = 1.1f;
-            fm.CT.PowerControl = p;
-            pendingThrottleDelta = 0.0f;
+        // Apply scroll-wheel throttle via IL-2's native HotKeyCmd (updates target throttle cleanly with zero drift!)
+        if (pendingWheelClicks != 0) {
+            int clicks = pendingWheelClicks;
+            pendingWheelClicks = 0;
+            applyWheelThrottleCmd(clicks);
         }
 
-        // Apply LMB gun fire
-        if (cfg.autoFireOnLMB && fm.CT != null && fm.CT.WeaponControl != null) {
+        // Apply LMB gun fire (pilot guns only — in gunner seat, LMB fires turret natively!)
+        if (cfg.autoFireOnLMB && !inGunnerSeat && fm.CT != null && fm.CT.WeaponControl != null) {
             if (fm.CT.WeaponControl.length > 0) fm.CT.WeaponControl[0] = lmbHeld;
             if (fm.CT.WeaponControl.length > 1) fm.CT.WeaponControl[1] = lmbHeld;
         }
 
-        // If in Free Look AND aim reticle is out of sight, WASD maneuvers move the aim reticle with the nose
-        if (freeLookHeld && !hud.lastAimVisible && (keyPitchDown || keyPitchUp || keyYawLeft || keyYawRight) && fm.Or != null) {
+        // In gunner seat OR Free Look with reticle out of sight: WASD moves the held aim direction with the nose!
+        if ((inGunnerSeat || (freeLookHeld && !hud.lastAimVisible))
+                && (keyPitchDown || keyPitchUp || keyYawLeft || keyYawRight) && fm.Or != null) {
             tmpC0.set(1.0, 0.0, 0.0);
             tmpC1.set(0.0, 1.0, 0.0);
             tmpC2.set(0.0, 0.0, 1.0);
@@ -821,6 +913,72 @@ public class WTMouseAim {
     private void showToast(String msg, long durationMs) {
         statusToast = msg;
         toastEndTime = Time.real() + durationMs;
+    }
+
+    private void queueScrollThrottle(int dz) {
+        int clicks;
+        if (Math.abs(dz) >= 120) {
+            clicks = dz / 120;
+        } else {
+            clicks = (dz > 0) ? 1 : -1;
+        }
+        pendingWheelClicks += clicks;
+        if (pendingWheelClicks > 25) pendingWheelClicks = 25;
+        if (pendingWheelClicks < -25) pendingWheelClicks = -25;
+    }
+
+    private void applyWheelThrottleCmd(int clicks) {
+        try {
+            if (!hotKeyExecLookedUp) {
+                hotKeyExecLookedUp = true;
+                Class hkcCls = Class.forName("com.maddox.rts.HotKeyCmd");
+                Class strCls = Class.forName("java.lang.String");
+                hotKeyExecM = hkcCls.getMethod("exec", new Class[] { strCls, strCls });
+            }
+            if (hotKeyExecM != null) {
+                String cmd = (clicks > 0) ? "AIRCRAFT_POWER_PLUS_5" : "AIRCRAFT_POWER_MINUS_5";
+                int n = (clicks > 0) ? clicks : -clicks;
+                Object[] params = new Object[] { "pilot", cmd };
+                for (int i = 0; i < n; i++) {
+                    hotKeyExecM.invoke(null, params);
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private void ensureGunnerReflect() {
+        if (gunnerReflectDone) return;
+        gunnerReflectDone = true;
+        try {
+            Class m3dCls = Class.forName("com.maddox.il2.game.Main3D");
+            cockpitCurField = m3dCls.getField("cockpitCur");
+            try { cockpitCurIndxM = m3dCls.getMethod("cockpitCurIndx", new Class[0]); } catch (Throwable ignore) {}
+            cockpitGunnerCls = Class.forName("com.maddox.il2.objects.air.CockpitGunner");
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private boolean isInGunnerCockpit(Main3D main3d) {
+        try {
+            ensureGunnerReflect();
+            if (cockpitCurField != null && cockpitGunnerCls != null) {
+                Object cur = cockpitCurField.get(main3d);
+                return cur != null && cockpitGunnerCls.isInstance(cur);
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    private int getCockpitIndex(Main3D main3d) {
+        try {
+            if (cockpitCurIndxM != null && main3d != null) {
+                Object res = cockpitCurIndxM.invoke(main3d, new Object[0]);
+                if (res instanceof Number) return ((Number) res).intValue();
+            }
+        } catch (Throwable ignore) {}
+        return 0;
     }
 
     private void ensureHookPilot() throws Exception {

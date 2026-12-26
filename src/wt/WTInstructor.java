@@ -54,7 +54,7 @@ public class WTInstructor {
     private double elevTrim = 0.0;
     private double rudTrim = 0.0;
     private double ailTrim = 0.0;
-    private double smoothElevCap = 0.78;
+    private double smoothElevCap = 0.96;
     private double manualPitchRamp = 0.0;
     private double manualYawRamp = 0.0;
     private double filtElevOut = 0.0;
@@ -69,14 +69,14 @@ public class WTInstructor {
 
     // Live-tunable 3D predictive orientation rollout parameters (zero-lag, wobble-free)
     public int predSteps = 10;
-    public double predStepDt = 0.026;
-    public double predElevCoeff = 11.0;
-    public double predAilCoeff = 7.0;
+    public double predStepDt = 0.025;
+    public double predElevCoeff = 14.5;
+    public double predAilCoeff = 7.5;
     public double predRudCoeff = 9.0;
     public double predAccWeight = 0.12;
     public double predLevelGain = 4.5;
     public double predLevelDeg = 6.5;
-    public double maxAutoElev = 0.78;
+    public double maxAutoElev = 0.96;
 
     // Live-tunable global scale / AoA parameters
     public double aoaSoftStart = 10.5;
@@ -268,11 +268,17 @@ public class WTInstructor {
         prevFwd.set(fwd);
         prevLeft.set(left);
 
-        // 3. Speed authority & dynamic-pressure gain schedule (never over-boost at low speed!)
+        // 3. Speed authority & dynamic-pressure gain schedule
+        // Full authority at dogfight speeds (<=380 km/h); steeper rolloff at high speed so dives never bounce!
         double speedKmh = (double) fm.getSpeedKMH();
         double airAuthority = smoothstep(35.0, 95.0, speedKmh) * (double) cfg.instructorStrength;
-        double spdClamped = clamp(speedKmh, 220.0, 650.0);
-        double qGain = clamp(Math.pow(qRefSpeed / spdClamped, qScaleExp), 0.50, 1.15);
+        double spdClamped = clamp(speedKmh, 220.0, 700.0);
+        double qGain;
+        if (spdClamped <= qRefSpeed) {
+            qGain = clamp(Math.pow(qRefSpeed / spdClamped, qScaleExp), 1.0, 1.15);
+        } else {
+            qGain = clamp(Math.pow(qRefSpeed / spdClamped, 1.15), 0.40, 1.0);
+        }
 
         // 4. Local-space & world-space geometry
         double localFwd   = dot(aimDir, fwd);
@@ -374,19 +380,18 @@ public class WTInstructor {
         }
         prevAoA = aoaDeg;
 
-        // Asymmetric smooth predictive elevator ceiling (fast cushion, very slow release during turns => ZERO sway!)
+        // Asymmetric smooth predictive elevator ceiling (full dogfight pull, smooth cushion only near stall!)
         // Adapts automatically to every aircraft (Spitfire, Bf-109, Zero, etc.) via fm.AOA_Crit
         double aoaCrit = (fm.AOA_Crit > 6.0f && fm.AOA_Crit < 40.0f) ? (double) fm.AOA_Crit : 16.0;
-        double predAoA = aoaDeg + Math.max(0.0, filtAoARate) * 0.14;
+        double predAoA = aoaDeg + Math.max(0.0, filtAoARate) * 0.10;
         double aoaFrac = predAoA / aoaCrit;
         double targetCap = maxAutoElev;
-        if (aoaFrac > 0.62) {
-            double t = smoothstep(0.62, 0.90, aoaFrac);
-            targetCap = maxAutoElev * (1.0 - 0.62 * t); // tapers smoothly to ~0.30 near stall
+        if (aoaFrac > 0.76) {
+            double t = smoothstep(0.76, 0.98, aoaFrac);
+            targetCap = maxAutoElev * (1.0 - 0.50 * t); // holds full pull up to 76% crit AoA, cushions smoothly to ~0.48 at stall
         }
-        // Release slowly while still pulling hard in a turn so it holds steady without pumping; release fast when done turning
-        double releaseRate = (angleOffTargetDeg < 6.0) ? 4.0 : 0.65;
-        double capRate = (targetCap < smoothElevCap) ? 9.0 : releaseRate;
+        double releaseRate = (angleOffTargetDeg < 6.0) ? 5.0 : 1.8;
+        double capRate = (targetCap < smoothElevCap) ? 10.0 : releaseRate;
         smoothElevCap += (targetCap - smoothElevCap) * (1.0 - Math.exp(-capRate * dtd));
 
         double elevCmd = clamp(cmds[0] * airAuthority, -maxAutoElev, smoothElevCap);
@@ -839,12 +844,12 @@ public class WTInstructor {
 
             // 405..407: Control values from predicted local direction
             double pSig = (lFwd >= 0.0) ? lUp : (lUp >= 0.0 ? 1.0 : -0.5);
-            // Roll-alignment pull gate on large turns so nose doesn't climb before banking
-            if (predErrDeg > 12.0 && lFwd >= 0.0) {
+            // Roll-alignment pull gate on large turns (snappy turn entry without waiting for perfect 90-deg roll)
+            if (predErrDeg > 14.0 && lFwd >= 0.0) {
                 double lat = Math.sqrt(lUp * lUp + lRight * lRight);
                 if (lat > 1e-6) {
-                    double gate = smoothstep(0.25, 0.78, Math.abs(lUp) / lat);
-                    double blend = smoothstep(12.0, 24.0, predErrDeg);
+                    double gate = smoothstep(0.18, 0.58, Math.abs(lUp) / lat);
+                    double blend = smoothstep(14.0, 26.0, predErrDeg);
                     pSig *= (1.0 - blend) + blend * gate;
                 }
             }
@@ -921,8 +926,12 @@ public class WTInstructor {
         double bankYawDamper = (-aosRad * 0.90 - filtYawRate * 2.4) * (1.0 - fineYawW);
         double fineYawComp = (aosRad * 1.1 - filtYawRate * 2.2) * fineYawW;
 
-        out[0] = (elevVal - filtPitchRate * 1.5) * qGain + elevTrim;
-        out[1] = (ailVal  - filtRollRate  * 0.45) * qGain;
+        // Strong pitch damping in fine aim (zero wobble), moderate in hard turns (strong pull, no high-speed bounce!)
+        double finePitchW = smoothstep(22.0, 8.0, curErrDeg);
+        double pitchDamp = 0.70 + 1.05 * finePitchW;
+
+        out[0] = elevVal * qGain - filtPitchRate * pitchDamp * Math.sqrt(qGain) + elevTrim;
+        out[1] = (ailVal  - filtRollRate  * 0.50) * qGain;
         out[2] = rudVal * qGain + bankYawDamper + fineYawComp + rudTrim;
     }
 

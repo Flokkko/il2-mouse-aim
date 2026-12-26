@@ -75,12 +75,12 @@ public class WTTest {
         aim.set(Math.cos(a15), 0.0, Math.sin(a15));
         inst.update(fm, 0.02f, aim, cfg, false, false, false, false, false, false);
         if (inst.stallLimiting) throw new RuntimeException("Expected stallLimiting=false (no instructor)");
-        if (fm.CT.ElevatorControl > 0.80f) throw new RuntimeException("Expected smooth auto-elevator cap <= 0.78: " + fm.CT.ElevatorControl);
+        if (fm.CT.ElevatorControl > 0.97f) throw new RuntimeException("Expected smooth auto-elevator cap <= 0.96: " + fm.CT.ElevatorControl);
 
         // 7. Manual keyboard override (Roll Left full -1.0 untouched + smooth ramped Pitch Up)
         fm.aoa = 2.0f;
         inst.update(fm, 0.02f, aim, cfg, false, true, true, false, false, false);
-        if (fm.CT.ElevatorControl <= 0.01f || fm.CT.ElevatorControl > 0.80f) {
+        if (fm.CT.ElevatorControl <= 0.01f || fm.CT.ElevatorControl > 0.97f) {
             throw new RuntimeException("Expected smooth ramped manual pitch up: " + fm.CT.ElevatorControl);
         }
         assertNear("manual roll left", fm.CT.AileronControl, -1.0f, 0.001f);

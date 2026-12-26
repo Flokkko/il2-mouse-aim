@@ -22,6 +22,7 @@ public class WTConfig {
     public float cameraSmoothness = 14.0f;
     public float normalFOV = 85.0f;
     public float cockpitFOV = 120.0f;
+    public float gunnerFOV = 100.0f;
     public float zoomFOV = 35.0f;
     public float zoomSpeed = 12.0f;
     public boolean zoomToggle = false;
@@ -105,6 +106,7 @@ public class WTConfig {
             else if ("CameraSmoothness".equalsIgnoreCase(k)) cameraSmoothness = Float.parseFloat(v);
             else if ("NormalFOV".equalsIgnoreCase(k)) normalFOV = Float.parseFloat(v);
             else if ("CockpitFOV".equalsIgnoreCase(k)) cockpitFOV = Float.parseFloat(v);
+            else if ("GunnerFOV".equalsIgnoreCase(k)) gunnerFOV = Float.parseFloat(v);
             else if ("ZoomFOV".equalsIgnoreCase(k)) zoomFOV = Float.parseFloat(v);
             else if ("ZoomSpeed".equalsIgnoreCase(k)) zoomSpeed = Float.parseFloat(v);
             else if ("ZoomToggle".equalsIgnoreCase(k)) zoomToggle = parseBool(v);
@@ -178,6 +180,7 @@ public class WTConfig {
             pw.println("CameraSmoothness=14.0");
             pw.println("NormalFOV=85.0");
             pw.println("CockpitFOV=120.0");
+            pw.println("GunnerFOV=100.0");
             pw.println("ZoomFOV=35.0");
             pw.println("ZoomSpeed=12.0");
             pw.println("ZoomToggle=0");
