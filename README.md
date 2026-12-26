@@ -1,5 +1,7 @@
 # IL-2 Sturmovik 1946 — 3D Mouse Aim Mod
 
+![3D Mouse Aim in-game preview](docs/preview.jpg)
+
 ## Requirements
 - IL-2 Sturmovik 1946 (4.12.2m) with SAS ModAct 5.x (`#SAS` enabled in `il2fb.ini`)
 - JDK 8+ (`javac`, `jar`) and Python 3
