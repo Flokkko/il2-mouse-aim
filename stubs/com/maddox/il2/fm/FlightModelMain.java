@@ -14,6 +14,8 @@ public class FlightModelMain {
     public float SensPitch;
     public float SensRoll;
     public float AOA_Crit;
+    public float Wingspan;
+    public float Length;
     public float q_;
     public float getSpeed() { return 0f; }
     public float getSpeedKMH() { return 0f; }

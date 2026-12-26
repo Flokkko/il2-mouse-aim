@@ -46,9 +46,9 @@ public class WTMouseAim {
     // aimPitch: [-88 deg .. +88 deg]
     private double aimAz = 0.0;
     private double aimPitch = 0.0;
+    private boolean pitchWrapInverted = false;
+    private long lastVertMoveMs = 0L;
     private final Vector3d aimDir = new Vector3d(1.0, 0.0, 0.0);
-    private final Vector3d aimUp = new Vector3d(0.0, 0.0, 1.0);
-    private final Vector3d aimLeftTmp = new Vector3d(0.0, 1.0, 0.0);
 
     // Free look state
     private boolean freeLookHeld = false;
@@ -85,6 +85,9 @@ public class WTMouseAim {
     private java.lang.reflect.Field cockpitCurField = null;
     private Method cockpitCurIndxM = null;
     private Class cockpitGunnerCls = null;
+    private java.lang.reflect.Field overLoadField = null;
+    private Method overLoadSetShowM = null;
+    private boolean f2OverLoadShown = false;
     private boolean cockpitMouseLocked = false;
     private boolean prevFreeLookInCockpit = false;
     private boolean hookPilotLookedUp = false;
@@ -186,6 +189,10 @@ public class WTMouseAim {
         if (cockpitMouseLocked) {
             setCockpitHookMouse(true, false);
             cockpitMouseLocked = false;
+        }
+        if (f2OverLoadShown) {
+            setOverLoadShow(Main3D.cur3D(), false);
+            f2OverLoadShown = false;
         }
         if (debugLog != null) {
             try {
@@ -365,29 +372,27 @@ public class WTMouseAim {
                 aimAz = Math.atan2(aimDir.y, aimDir.x);
                 aimPitch = Math.asin(clamp(aimDir.z, -0.999, 0.999));
             } else {
-                // Full 3D gimbal-free F2 aim rotation (wraps smoothly over straight up / straight down!)
-                double lx = aimUp.y * aimDir.z - aimUp.z * aimDir.y;
-                double ly = aimUp.z * aimDir.x - aimUp.x * aimDir.z;
-                double lz = aimUp.x * aimDir.y - aimUp.y * aimDir.x;
-                double lLen = Math.sqrt(lx * lx + ly * ly + lz * lz);
-                if (lLen > 1e-6) {
-                    aimLeftTmp.set(lx / lLen, ly / lLen, lz / lLen);
-                }
-                if (dx != 0) {
-                    rotateAroundAxis(aimDir, aimUp, -(double) dx * sx);
+                long nowM = System.currentTimeMillis();
+                if (pitchWrapInverted && Math.abs(aimPitch) < 1.35 && (nowM - lastVertMoveMs) > 200L) {
+                    pitchWrapInverted = false;
                 }
                 if (dy != 0) {
-                    rotateAroundAxis(aimDir, aimLeftTmp, -(double) dy * sy);
-                    rotateAroundAxis(aimUp, aimLeftTmp, -(double) dy * sy);
+                    lastVertMoveMs = nowM;
                 }
-                normalizeVec(aimDir);
-                double du = aimUp.x * aimDir.x + aimUp.y * aimDir.y + aimUp.z * aimDir.z;
-                aimUp.x -= du * aimDir.x;
-                aimUp.y -= du * aimDir.y;
-                aimUp.z -= du * aimDir.z;
-                normalizeVec(aimUp);
-                aimAz = Math.atan2(aimDir.y, aimDir.x);
-                aimPitch = Math.asin(clamp(aimDir.z, -0.9999, 0.9999));
+                aimAz = wrapAngle(aimAz - (double) dx * sx);
+                double dPitch = (double) dy * sy;
+                aimPitch += pitchWrapInverted ? -dPitch : dPitch;
+                double halfPi = Math.PI * 0.5;
+                if (aimPitch > halfPi) {
+                    aimPitch = Math.PI - aimPitch;
+                    aimAz = wrapAngle(aimAz + Math.PI);
+                    pitchWrapInverted = !pitchWrapInverted;
+                } else if (aimPitch < -halfPi) {
+                    aimPitch = -Math.PI - aimPitch;
+                    aimAz = wrapAngle(aimAz + Math.PI);
+                    pitchWrapInverted = !pitchWrapInverted;
+                }
+                updateAimDirVector();
             }
         } else if ("msgMouseButton".equals(name) && args.length >= 2) {
             int btn = ((Integer) args[0]).intValue();
@@ -474,22 +479,10 @@ public class WTMouseAim {
             }
             aimAz = Math.atan2(tmpFwd.y, tmpFwd.x);
             aimPitch = Math.asin(clamp(tmpFwd.z, -0.999, 0.999));
+            pitchWrapInverted = false;
             updateAimDirVector();
-            resetAimUpHorizon();
             cameraHook.resetToDirection(aimDir);
             instructor.reset();
-        }
-    }
-
-    private void resetAimUpHorizon() {
-        double ux = -aimDir.z * aimDir.x;
-        double uy = -aimDir.z * aimDir.y;
-        double uz = 1.0 - aimDir.z * aimDir.z;
-        double len = Math.sqrt(ux * ux + uy * uy + uz * uz);
-        if (len > 1e-4) {
-            aimUp.set(ux / len, uy / len, uz / len);
-        } else {
-            aimUp.set(-Math.cos(aimAz), -Math.sin(aimAz), 0.0);
         }
     }
 
@@ -528,26 +521,6 @@ public class WTMouseAim {
             out.set(Math.cos(freeAz) * cp, Math.sin(freeAz) * cp, Math.sin(freePitch));
         } else {
             out.set(aimDir);
-        }
-    }
-
-    public void getCameraTargetUp(Vector3d out) {
-        if (freeLookHeld) {
-            double cp = Math.cos(freePitch);
-            double fx = Math.cos(freeAz) * cp;
-            double fy = Math.sin(freeAz) * cp;
-            double fz = Math.sin(freePitch);
-            double ux = -fz * fx;
-            double uy = -fz * fy;
-            double uz = 1.0 - fz * fz;
-            double len = Math.sqrt(ux * ux + uy * uy + uz * uz);
-            if (len > 1e-4) {
-                out.set(ux / len, uy / len, uz / len);
-            } else {
-                out.set(0.0, 0.0, 1.0);
-            }
-        } else {
-            out.set(aimUp);
         }
     }
 
@@ -616,6 +589,17 @@ public class WTMouseAim {
         ensureGunnerReflect();
         boolean gunnerNow = inInternal && isInGunnerCockpit(main3d);
         int curIdx = inInternal ? getCockpitIndex(main3d) : -1;
+
+        // Enable native IL-2 first-person G-force blackout/redout overlay (Main3D.overLoad) in F2 camera too!
+        if (isOutsideNow) {
+            setOverLoadShow(main3d, true);
+            f2OverLoadShown = true;
+        } else if (f2OverLoadShown) {
+            if (main3d.isViewOutside()) {
+                setOverLoadShow(main3d, false);
+            }
+            f2OverLoadShown = false;
+        }
 
         if (curIdx != prevCockpitIdx) {
             zoomActive = false; // unzoom automatically on any view switch (F1 / F2 / Gunner)
@@ -712,12 +696,6 @@ public class WTMouseAim {
         }
 
         // Smooth Zoom FOV interpolation (applies to BOTH exterior camera3D AND F1 interior cameraCockpit!)
-        // Keep aimUp aligned with horizon-level camera whenever outside the vertical wrap zone (|pitch| < ~50 deg)
-        if (enabled && !inCockpitView && !freeLookHeld && !Time.isPaused()) {
-            if (Math.abs(aimDir.z) < 0.76) {
-                resetAimUpHorizon();
-            }
-        }
 
         if (enabled && player != null && main3d.camera3D != null && !Time.isPaused()) {
             boolean isOutside = main3d.isViewOutside() && main3d.viewActor() == player;
@@ -829,6 +807,7 @@ public class WTMouseAim {
             normalizeVec(tmpFwd);
             aimAz = Math.atan2(tmpFwd.y, tmpFwd.x);
             aimPitch = Math.asin(clamp(tmpFwd.z, -0.999, 0.999));
+            pitchWrapInverted = false;
             updateAimDirVector();
         }
 
@@ -954,7 +933,27 @@ public class WTMouseAim {
             Class m3dCls = Class.forName("com.maddox.il2.game.Main3D");
             cockpitCurField = m3dCls.getField("cockpitCur");
             try { cockpitCurIndxM = m3dCls.getMethod("cockpitCurIndx", new Class[0]); } catch (Throwable ignore) {}
+            try { overLoadField = m3dCls.getField("overLoad"); } catch (Throwable ignore) {}
             cockpitGunnerCls = Class.forName("com.maddox.il2.objects.air.CockpitGunner");
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private void setOverLoadShow(Main3D main3d, boolean show) {
+        if (main3d == null) return;
+        try {
+            ensureGunnerReflect();
+            if (overLoadField != null) {
+                Object ol = overLoadField.get(main3d);
+                if (ol != null) {
+                    if (overLoadSetShowM == null) {
+                        overLoadSetShowM = ol.getClass().getMethod("setShow", new Class[] { Boolean.TYPE });
+                    }
+                    if (overLoadSetShowM != null) {
+                        overLoadSetShowM.invoke(ol, new Object[] { show ? Boolean.TRUE : Boolean.FALSE });
+                    }
+                }
+            }
         } catch (Throwable ignore) {
         }
     }

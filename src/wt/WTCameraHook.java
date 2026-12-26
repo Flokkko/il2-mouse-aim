@@ -85,8 +85,20 @@ public class WTCameraHook extends HookRender {
         }
 
         // Clean horizon-level chase camera behind aircraft along -camDir
+        // Auto-scale distance & height for larger aircraft (twin-engine, heavy bombers) using fm.Wingspan / fm.Length
         double dist = (double) owner.cfg.cameraDistance;
         double height = (double) owner.cfg.cameraHeight;
+        FlightModel fm = World.getPlayerFM();
+        if (fm != null) {
+            double span = (double) fm.Wingspan;
+            double len = (double) fm.Length * 1.15;
+            double maxDim = (span > len) ? span : len;
+            if (maxDim > 12.5) {
+                double ratio = clamp(maxDim / 12.5, 1.0, 5.5);
+                dist *= 1.0 + (ratio - 1.0) * 0.50;
+                height *= 1.0 + (ratio - 1.0) * 0.42;
+            }
+        }
 
         // Organic "sense of flight" F2 idle camera float + subtle high-speed airflow shimmer
         double targetZoom = owner.isZoomActive() ? 1.0 : 0.0;
@@ -96,7 +108,6 @@ public class WTCameraHook extends HookRender {
         double floatUp = 0.0;
         double floatDist = 0.0;
         if (!Time.isPaused()) {
-            FlightModel fm = World.getPlayerFM();
             if (fm != null && !fm.isReadyToDie()) {
                 double spd = (double) fm.getSpeedKMH();
                 double airScale = smoothstep(60.0, 260.0, spd) * (1.0 - 0.85 * filtZoomFrac);
