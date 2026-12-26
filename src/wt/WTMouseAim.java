@@ -177,7 +177,6 @@ public class WTMouseAim {
             setCockpitHookMouse(true, false);
             cockpitMouseLocked = false;
         }
-        WTLabelsBridge.shutdown();
         if (debugLog != null) {
             try {
                 debugLog.flush();
@@ -687,9 +686,6 @@ public class WTMouseAim {
             statusToast,
             toastAlpha
         );
-
-        // Render separate hot-reloading WTLabels mod (WTLabels/wtlabels.jar)
-        WTLabelsBridge.onRenderHUD(main3d);
     }
 
     private void onFlightTick(FlightModelMain fm, float dt) {

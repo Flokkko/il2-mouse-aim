@@ -1,4 +1,4 @@
-# IL-2 Sturmovik 1946 — 3D Mouse Aim & Aircraft Labels Mod
+# IL-2 Sturmovik 1946 — 3D Mouse Aim Mod
 
 ## Requirements
 - IL-2 Sturmovik 1946 (4.12.2m) with SAS ModAct 5.x (`#SAS` enabled in `il2fb.ini`)
@@ -39,7 +39,6 @@
 
 ## Configuration
 - `MouseAim.ini` — sensitivity, FOV, camera height/distance, keybindings
-- `WTLabels.ini` — label range, close-in fade distance, font, toggles
 
 ## License
 MIT — see [LICENSE](LICENSE).
