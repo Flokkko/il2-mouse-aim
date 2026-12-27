@@ -39,7 +39,8 @@ public class WTTest {
         fm.SensYaw = 0.50f;
         fm.AOA_Crit = 16.0f;
 
-        // 1. Aim straight ahead (+X) -> ~0 control
+        // 1. Aim straight ahead (+X) at 0 deg AoA -> ~0 control
+        fm.aoa = 0.0f;
         Vector3d aim = new Vector3d(1.0, 0.0, 0.0);
         inst.update(fm, 0.02f, aim, cfg, false, false, false, false, false, false);
         assertNear("straight elev", fm.CT.ElevatorControl, 0.0f, 0.05f);

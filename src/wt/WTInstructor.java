@@ -67,16 +67,33 @@ public class WTInstructor {
     // Active control architecture (1..11; 11 = 3D SO(3) Predictive Orientation Rollout)
     public int method = 11;
 
-    // Live-tunable 3D predictive orientation rollout parameters (zero-lag, wobble-free)
-    public int predSteps = 10;
-    public double predStepDt = 0.025;
-    public double predElevCoeff = 14.5;
-    public double predAilCoeff = 7.5;
-    public double predRudCoeff = 9.0;
-    public double predAccWeight = 0.12;
-    public double predLevelGain = 4.5;
-    public double predLevelDeg = 6.5;
+    // Live-tunable 3D predictive orientation rollout parameters (calibrated against flight telemetry)
+    public int predSteps = 8;
+    public double predStepDt = 0.018;
+    public double predElevCoeff = 24.0;
+    public double predAilCoeff = 17.6;
+    public double predRudCoeff = 21.9;
+    public double predAccWeight = 0.08;
+    public double predLevelGain = 3.9;
+    public double predLevelDeg = 5.5;
     public double maxAutoElev = 0.96;
+    public double pitchDampTurn = 0.35;
+    public double pitchDampFine = 2.64;
+    public double rollDamp = 1.15;
+    public double yawDampFine = 3.20;
+    public double yawDampBank = 2.10;
+    public double qHighExp = 1.15;
+    public double aoaFFGain = 2.27;
+    public double aosFFGain = 2.48;
+    public double bankTopRudGain = 11.00;
+    public double bankGravRudGain = 0.28;
+
+    // Per-aircraft adaptation (Spitfire-class high-authority elevators): refSensPitch=0 disables scaling
+    public double refSensPitch = 0.0;
+    public double aoaCushionStart = 0.58;
+    public double aoaLimitStart = 0.84;
+    public double aoaLimitGain = 5.5;
+    public double pitchAuth = 1.0;
 
     // Live-tunable global scale / AoA parameters
     public double aoaSoftStart = 10.5;
@@ -148,6 +165,21 @@ public class WTInstructor {
                 else if ("predAccWeight".equalsIgnoreCase(k)) predAccWeight = v;
                 else if ("predLevelGain".equalsIgnoreCase(k)) predLevelGain = v;
                 else if ("predLevelDeg".equalsIgnoreCase(k)) predLevelDeg = v;
+                else if ("maxAutoElev".equalsIgnoreCase(k)) maxAutoElev = v;
+                else if ("pitchDampTurn".equalsIgnoreCase(k)) pitchDampTurn = v;
+                else if ("pitchDampFine".equalsIgnoreCase(k)) pitchDampFine = v;
+                else if ("rollDamp".equalsIgnoreCase(k)) rollDamp = v;
+                else if ("yawDampFine".equalsIgnoreCase(k)) yawDampFine = v;
+                else if ("yawDampBank".equalsIgnoreCase(k)) yawDampBank = v;
+                else if ("qHighExp".equalsIgnoreCase(k)) qHighExp = v;
+                else if ("aoaFFGain".equalsIgnoreCase(k)) aoaFFGain = v;
+                else if ("aosFFGain".equalsIgnoreCase(k)) aosFFGain = v;
+                else if ("bankTopRudGain".equalsIgnoreCase(k)) bankTopRudGain = v;
+                else if ("bankGravRudGain".equalsIgnoreCase(k)) bankGravRudGain = v;
+                else if ("refSensPitch".equalsIgnoreCase(k)) refSensPitch = v;
+                else if ("aoaCushionStart".equalsIgnoreCase(k)) aoaCushionStart = v;
+                else if ("aoaLimitStart".equalsIgnoreCase(k)) aoaLimitStart = v;
+                else if ("aoaLimitGain".equalsIgnoreCase(k)) aoaLimitGain = v;
                 else if ("aoaSoftStart".equalsIgnoreCase(k)) aoaSoftStart = v;
                 else if ("aoaSoftGain".equalsIgnoreCase(k)) aoaSoftGain = v;
                 else if ("aoaLeadSec".equalsIgnoreCase(k)) aoaLeadSec = v;
@@ -277,7 +309,7 @@ public class WTInstructor {
         if (spdClamped <= qRefSpeed) {
             qGain = clamp(Math.pow(qRefSpeed / spdClamped, qScaleExp), 1.0, 1.15);
         } else {
-            qGain = clamp(Math.pow(qRefSpeed / spdClamped, 1.15), 0.40, 1.0);
+            qGain = clamp(Math.pow(qRefSpeed / spdClamped, qHighExp), 0.35, 1.0);
         }
 
         // 4. Local-space & world-space geometry
@@ -365,7 +397,7 @@ public class WTInstructor {
                 break;
             default:
                 runMethod11_PredictiveRollout(dtd, qGain, airAuthority, aimDir, angleOffTargetDeg,
-                    aosRad, autoLvl, cmds);
+                    aoaRad, aosRad, autoLvl, cmds);
                 break;
         }
 
@@ -382,22 +414,26 @@ public class WTInstructor {
 
         // Asymmetric smooth predictive elevator ceiling (full dogfight pull, smooth cushion only near stall!)
         // Adapts automatically to every aircraft (Spitfire, Bf-109, Zero, etc.) via fm.AOA_Crit
+        stallLimiting = false;
         double aoaCrit = (fm.AOA_Crit > 6.0f && fm.AOA_Crit < 40.0f) ? (double) fm.AOA_Crit : 16.0;
-        double predAoA = aoaDeg + Math.max(0.0, filtAoARate) * 0.10;
+        pitchAuth = (refSensPitch > 0.0 && fm.SensPitch > refSensPitch) ? clamp(refSensPitch / (double) fm.SensPitch, 0.45, 1.0) : 1.0;
+        double predAoA = aoaDeg + Math.max(0.0, filtAoARate) * 0.06;
         double aoaFrac = predAoA / aoaCrit;
-        double targetCap = maxAutoElev;
-        if (aoaFrac > 0.76) {
-            double t = smoothstep(0.76, 0.98, aoaFrac);
-            targetCap = maxAutoElev * (1.0 - 0.50 * t); // holds full pull up to 76% crit AoA, cushions smoothly to ~0.48 at stall
+
+        // Integrating AoA governor: the elevator ceiling slides to whatever value holds AoA at ~aoaLimitStart of critical.
+        // Continuous (no bang-bang), so a sustained turn holds a STEADY elevator instead of pull/release pumping.
+        double aoaErr = aoaFrac - aoaLimitStart;
+        if (aoaErr > 0.02) {
+            smoothElevCap -= (aoaErr - 0.02) * 7.0 * dtd;
+        } else if (aoaErr < -0.02) {
+            double upRate = (angleOffTargetDeg < 6.0) ? 3.5 : 1.6;
+            smoothElevCap += (-aoaErr - 0.02) * upRate * dtd;
         }
-        double releaseRate = (angleOffTargetDeg < 6.0) ? 5.0 : 1.8;
-        double capRate = (targetCap < smoothElevCap) ? 10.0 : releaseRate;
-        smoothElevCap += (targetCap - smoothElevCap) * (1.0 - Math.exp(-capRate * dtd));
+        smoothElevCap = clamp(smoothElevCap, 0.28, maxAutoElev);
 
         double elevCmd = clamp(cmds[0] * airAuthority, -maxAutoElev, smoothElevCap);
         double ailCmd  = clamp(cmds[1] * airAuthority, -1.0, 1.0);
         double rudCmd  = clamp(cmds[2] * airAuthority, -1.0, 1.0);
-        stallLimiting = false;
 
         // 5. Manual Keyboard Overrides (WASD smoothly ramped & stall-protected; QE roll untouched!)
         double targetManPitch = 0.0;
@@ -806,7 +842,7 @@ public class WTInstructor {
     // =========================================================================
     private void runMethod11_PredictiveRollout(
             double dt, double qGain, double auth, Vector3d aimDir, double curErrDeg,
-            double aosRad, double autoLvl, double[] out) {
+            double aoaRad, double aosRad, double autoLvl, double[] out) {
         // 401: AngularSpeed = Aircraft.AngularSpeed
         double wP = filtPitchRate;
         double wY = filtYawRate;
@@ -844,31 +880,41 @@ public class WTInstructor {
 
             // 405..407: Control values from predicted local direction
             double pSig = (lFwd >= 0.0) ? lUp : (lUp >= 0.0 ? 1.0 : -0.5);
-            // Roll-alignment pull gate on large turns (snappy turn entry without waiting for perfect 90-deg roll)
-            if (predErrDeg > 14.0 && lFwd >= 0.0) {
+            // Roll-alignment pull gate on large turns (never push negative G while rolling into a descending turn)
+            if (predErrDeg > 12.0 && lFwd >= 0.0) {
                 double lat = Math.sqrt(lUp * lUp + lRight * lRight);
                 if (lat > 1e-6) {
-                    double gate = smoothstep(0.18, 0.58, Math.abs(lUp) / lat);
-                    double blend = smoothstep(14.0, 26.0, predErrDeg);
+                    double upFrac = lUp / lat;
+                    double gate;
+                    if (upFrac >= 0.0) {
+                        gate = smoothstep(0.18, 0.58, upFrac);
+                    } else {
+                        // Negative pitch error during a diagonal descending turn: hold ~0G while rolling over to positive-G pull!
+                        gate = smoothstep(0.68, 0.94, -upFrac);
+                    }
+                    double blend = smoothstep(12.0, 22.0, predErrDeg);
                     pSig *= (1.0 - blend) + blend * gate;
                 }
             }
-            // Only use fine gunnery yaw when wings are mostly level (never kick rudder in an 80-deg banked turn!)
+            // Fine gunnery yaw when wings are level; strong top-rudder + gravity feedforward when banked so + stays in circle!
             double bankLevelW = smoothstep(0.65, 0.94, pUz);
-            double fineYawW = smoothstep(14.0, 3.0, predErrDeg) * bankLevelW;
+            double fineYawW = smoothstep(16.0, 3.0, predErrDeg) * bankLevelW;
+            double bankW = 1.0 - bankLevelW;
+            double bankTopRud = (lRight * bankTopRudGain + pRz * bankGravRudGain) * bankW;
 
             elevVal = pSig * predElevCoeff;
-            rudVal  = lRight * fineYawW * predRudCoeff;
+            rudVal  = lRight * fineYawW * predRudCoeff + bankTopRud;
 
-            // Wings-level blend using predicted bank orientation (pRz, pUz)
+            // Wings-level blend: full 100% aileron roll-in on turns, gentle ~42% aileron rollout when on target!
             double aggRoll = lRight * predAilCoeff;
-            double lvlRoll = ((pUz >= -0.1) ? pRz : (pRz >= 0.0 ? 1.0 : -1.0)) * predLevelGain * autoLvl;
+            double lvlRoll = clamp(((pUz >= -0.1) ? pRz : (pRz >= 0.0 ? 1.0 : -1.0)) * predLevelGain * autoLvl, -0.45, 0.45);
             double turnW = smoothstep(0.0, predLevelDeg, predErrDeg);
             ailVal = lvlRoll + (aggRoll - lvlRoll) * turnW;
 
-            // Prevent unintentional inverted over-bank (>86 deg) on horizontal turns
-            if (pUz < 0.08 && aimDir.z > -0.35) {
-                double guard = smoothstep(0.08, -0.05, pUz);
+            // Only guard against unintentional over-bank (>96 deg) on level/climbing turns;
+            // on descending diagonal turns (aimDir.z < pFz - 0.05), allow natural 110-135+ deg roll-over into positive-G pull!
+            if (pUz < -0.10 && aimDir.z >= (pFz - 0.05)) {
+                double guard = smoothstep(-0.10, -0.22, pUz);
                 if (pRz < 0.0 && ailVal > 0.0) ailVal *= (1.0 - guard);
                 else if (pRz > 0.0 && ailVal < 0.0) ailVal *= (1.0 - guard);
             }
@@ -916,22 +962,24 @@ public class WTInstructor {
             pRx = nRx; pRy = nRy; pRz = nRz;
         }
 
-        // Settled auto-trim + direct zero-lag rate damping (kills 1.5-2Hz pitch/yaw wobble!)
+        // Settled auto-trim + AoA/AoS static-stability feedforward cancellation + rate damping!
         double curUp = dot(aimDir, up);
         double curRight = dot(aimDir, right);
         updateTrim(dt, auth, curUp, curRight, curErrDeg, 18.0, 20.0, 0.06, 0.07);
         double bankLevelW = smoothstep(0.65, 0.94, up.z);
-        double fineYawW = smoothstep(14.0, 3.0, curErrDeg) * bankLevelW;
-        // Direct viscous damping on pitch/yaw/roll kills all residual 1.5-2 Hz oscillation
-        double bankYawDamper = (-aosRad * 0.90 - filtYawRate * 2.4) * (1.0 - fineYawW);
-        double fineYawComp = (aosRad * 1.1 - filtYawRate * 2.2) * fineYawW;
+        double fineYawW = smoothstep(16.0, 3.0, curErrDeg) * bankLevelW;
+
+        // Direct AoA & AoS weathercock restoring-moment feedforward (keeps nose glued at 0.0 deg while flight path catches up!)
+        double aoaFF = clamp(aoaRad * aoaFFGain, -0.45, 0.45) * qGain;
+        double bankYawDamper = (-aosRad * 0.25 - filtYawRate * yawDampBank) * (1.0 - fineYawW);
+        double fineYawComp = (clamp(aosRad * aosFFGain, -0.55, 0.55) * qGain - filtYawRate * yawDampFine) * fineYawW;
 
         // Strong pitch damping in fine aim (zero wobble), moderate in hard turns (strong pull, no high-speed bounce!)
         double finePitchW = smoothstep(22.0, 8.0, curErrDeg);
-        double pitchDamp = 0.70 + 1.05 * finePitchW;
+        double pitchDamp = pitchDampTurn + (pitchDampFine - pitchDampTurn) * finePitchW;
 
-        out[0] = elevVal * qGain - filtPitchRate * pitchDamp * Math.sqrt(qGain) + elevTrim;
-        out[1] = (ailVal  - filtRollRate  * 0.50) * qGain;
+        out[0] = (elevVal * qGain + aoaFF - filtPitchRate * pitchDamp * Math.sqrt(qGain)) * pitchAuth + elevTrim;
+        out[1] = (ailVal  - filtRollRate  * rollDamp) * qGain;
         out[2] = rudVal * qGain + bankYawDamper + fineYawComp + rudTrim;
     }
 

@@ -18,26 +18,27 @@ public class WTAutoTest {
     private double basePitch = 0.0;
     private String runId = "0";
 
-    private static final int NUM_STAGES = 8;
+    private static final int NUM_STAGES = 9;
     private static final String[] STAGE_NAMES = new String[] {
         "01_PitchUp15",
         "02_PitchDown15",
         "03_LevelRecov",
         "04_FineRight6",
         "05_FineLeft6",
-        "06_MicroDiag2",
-        "07_RightTurn45",
-        "08_LeftTurn45"
+        "06_Right25_Dn10",
+        "07_Return_Up10",
+        "08_RightTurn45",
+        "09_LeftTurn45"
     };
     private static final double[] STAGE_END_SEC = new double[] {
-        2.0, 4.0, 5.8, 7.8, 9.8, 11.6, 14.8, 18.0
+        3.0, 6.0, 8.5, 11.5, 14.5, 18.3, 22.1, 26.5, 30.9
     };
-    // Symmetric offsets: net heading change = 0, net pitch change ~ 0 (safe for 500+ consecutive runs)
+    // Symmetric offsets: net heading change = 0, net pitch change ~ 0 (symmetric 9-stage benchmark)
     private static final double[] STAGE_DAZ_DEG = new double[] {
-        0.0, 0.0, 0.0, -6.0, 0.0, -2.0, -45.0, 0.0
+        0.0, 0.0, 0.0, -6.0, 0.0, -25.0, 0.0, -45.0, 0.0
     };
     private static final double[] STAGE_DPITCH_DEG = new double[] {
-        15.0, -15.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0
+        15.0, -15.0, 0.0, 0.0, 0.0, -10.0, 0.0, 0.0, 0.0
     };
 
     private int curStage = -1;
@@ -90,10 +91,10 @@ public class WTAutoTest {
         running = true;
         startMs = nowMs;
         baseAz = curAz;
-        // Keep altitude safely in [1100m, 3200m] over 500+ consecutive runs
-        if (altMeters < 1100.0f) basePitch = Math.toRadians(3.5);
-        else if (altMeters > 3200.0f) basePitch = Math.toRadians(-3.5);
-        else basePitch = 0.0;
+        // Keep altitude safely in [1600m, 3400m] even with descending diagonal stages
+        if (altMeters < 1600.0f) basePitch = Math.toRadians(7.0);
+        else if (altMeters > 3400.0f) basePitch = Math.toRadians(-4.0);
+        else basePitch = Math.toRadians(1.5);
         runId = id;
         curStage = -1;
         for (int i = 0; i < NUM_STAGES; i++) {
@@ -146,8 +147,8 @@ public class WTAutoTest {
                 if (bounce > maxOvershoot[st]) maxOvershoot[st] = bounce;
             }
 
-            // Final 0.75s settling window
-            if (stageT >= stageDur - 0.75) {
+            // Final 1.2s settling window (gives plenty of time to stabilize and catches slow oscillations)
+            if (stageT >= stageDur - 1.20) {
                 finalErrSum[st] += err;
                 finalSamples[st]++;
                 double rateMag = Math.abs(inst.lastPitchRateDeg) + Math.abs(inst.lastYawRateDeg);

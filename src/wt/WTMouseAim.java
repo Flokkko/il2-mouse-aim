@@ -768,6 +768,7 @@ public class WTMouseAim {
         // Sync aim direction immediately on first tick of a new mission/aircraft so it never pulls away on spawn
         if (fm != lastSyncedFM) {
             lastSyncedFM = fm;
+            logAircraftInfo(fm);
             syncAimToPlayer();
         }
 
@@ -826,6 +827,27 @@ public class WTMouseAim {
         );
 
         logTelemetry(fm);
+    }
+
+    private void logAircraftInfo(FlightModelMain fm) {
+        PrintWriter pw = null;
+        try {
+            Aircraft pl = World.getPlayerAircraft();
+            pw = new PrintWriter(new FileWriter("WTMouseAim_aircraft.txt", true));
+            StringBuffer sb = new StringBuffer(160);
+            sb.append(pl != null ? pl.getClass().getName() : "?");
+            sb.append(" SensPitch=").append(fm.SensPitch);
+            sb.append(" SensYaw=").append(fm.SensYaw);
+            sb.append(" SensRoll=").append(fm.SensRoll);
+            sb.append(" AOA_Crit=").append(fm.AOA_Crit);
+            sb.append(" Wingspan=").append(fm.Wingspan);
+            sb.append(" Length=").append(fm.Length);
+            pw.println(sb.toString());
+            pw.flush();
+        } catch (Throwable ignore) {
+        } finally {
+            if (pw != null) { try { pw.close(); } catch (Throwable ignore) {} }
+        }
     }
 
     private void logTelemetry(FlightModelMain fm) {
