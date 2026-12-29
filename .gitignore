@@ -1,7 +1,6 @@
 # Runtime logs, telemetry & hot-reload temp jars
 runtime/
 presets/best_opt/
-wtmouseaim.jar
 _active_*.jar
 
 # Build outputs & Python cache
