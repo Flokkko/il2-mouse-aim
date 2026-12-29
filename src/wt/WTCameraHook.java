@@ -14,9 +14,9 @@ import com.maddox.il2.fm.FlightModel;
 import com.maddox.rts.Time;
 
 /**
- * 3D 3rd-Person Chase Camera Hook (Java 1.3.1 compatible).
+ * 1:1 3D Mouse Aim 3rd-Person Chase Camera Hook (Java 1.3.1 compatible).
  *
- * Provides a smooth horizon-level F2 external chase camera:
+ * Reproduces 3D Mouse Aim authentic F2 external camera feel:
  * - Horizon-level chase orbit along aim / free-look vector (kren = 0)
  * - Smooth RMB zoom camera pull-in (closer distance + lower height so airframe doesn't block sight)
  * - Physical spring-damped distance pull-back on acceleration/WEP, high airspeed, and high-G turns

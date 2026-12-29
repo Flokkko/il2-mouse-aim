@@ -1,7 +1,11 @@
 import os, struct, zipfile, sys
 
-IL2_DIR = os.environ.get('IL2_DIR', r'C:\Program Files (x86)\Steam\steamapps\common\IL 2 Sturmovik 1946')
-RT_JAR = os.path.join(IL2_DIR, 'lib', 'rt.jar')
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(_HERE).lower() == 'tools' and os.path.basename(os.path.dirname(_HERE)).lower() == 'wtmouseaim':
+    _GAME_DIR = os.path.dirname(os.path.dirname(_HERE))
+else:
+    _GAME_DIR = r'D:\SteamLibrary\steamapps\common\IL 2 Sturmovik 1946'
+RT_JAR = os.path.join(_GAME_DIR, 'lib', 'rt.jar')
 
 def parse_class_members(data):
     """Return (this_class, super_class, interfaces, methods_set, fields_set)"""

@@ -315,39 +315,39 @@ def patch_flightmodelmain(fm_in, fm_out):
     hook_body = struct.pack('>HHI', 3, 2, len(hook_code)) + hook_code + struct.pack('>HH', 0, 0)
     fm.methods.append([0x0002, hook_ni, hook_di, [[code_attr_name, hook_body]]]) # ACC_PRIVATE
 
-    # Surgically replace the 3-byte invokevirtual update(F)V at offset 44 in tick()
-    # with 3-byte invokespecial _wtUpdateHook(F)V (ZERO offset shifts!)
+    # Surgically scan tick() for invokevirtual update(F)V (2A 25 B6 <orig_update_mref>)
+    # and replace with 3-byte invokespecial _wtUpdateHook(F)V (ZERO offset shifts, works on both ModAct & BAT 4.0!)
     patched = False
+    target_seq = bytes([0x2A, 0x25, 0xB6]) + struct.pack('>H', orig_update_mref)
     for m in fm.methods:
         if fm.utf8(m[1]) == 'tick' and fm.utf8(m[2]) == '()Z':
             for attr in m[3]:
                 if fm.utf8(attr[0]) == 'Code':
                     body = bytearray(attr[1])
                     max_stack, max_locals, code_len = struct.unpack_from('>HHI', body, 0)
-                    # Verify bytes at pc=42..46: 2A (aload_0), 25 (fload_3), B6 XX XX (invokevirtual update)
-                    base = 8 + 42
-                    assert body[base] == 0x2A and body[base+1] == 0x25 and body[base+2] == 0xB6, \
-                        f'Unexpected tick() bytes at pc=42: {body[base:base+5].hex()}'
-                    old_idx = struct.unpack_from('>H', body, base+3)[0]
-                    assert old_idx == orig_update_mref, f'Unexpected methodref {old_idx} != {orig_update_mref}'
+                    code_slice = bytes(body[8:8+code_len])
+                    off = code_slice.find(target_seq)
+                    assert off >= 0, f'Could not find invokevirtual update(F)V in tick()'
+                    base = 8 + off
                     body[base+2] = 0xB7 # invokespecial
                     struct.pack_into('>H', body, base+3, hook_mref)
                     attr[1] = bytes(body)
                     patched = True
+                    print(f'Patched FlightModelMain.tick() at pc={off}')
     assert patched, 'Failed to patch FlightModelMain.tick()'
     fm.save(fm_out)
     print(f'Patched FlightModelMain -> {fm_out} (CP size={len(fm.cp)})')
 
 if __name__ == '__main__':
-    il2_dir = os.environ.get('IL2_DIR', r'C:\Program Files (x86)\Steam\steamapps\common\IL 2 Sturmovik 1946')
-    xtd = os.path.join(il2_dir, '#SAS', 'XTD')
-    os.makedirs('out_mod', exist_ok=True)
+    src_dir = sys.argv[1] if len(sys.argv) > 1 else r'D:\SteamLibrary\steamapps\common\IL 2 Sturmovik 1946\#SAS\XTD'
+    out_dir = sys.argv[2] if len(sys.argv) > 2 else 'out_mod'
+    os.makedirs(out_dir, exist_ok=True)
     transplant_bridge_into_main3d(
-        os.path.join(xtd, '6C333082A95FC852'),
+        os.path.join(src_dir, '6C333082A95FC852'),
         r'build_bridge\com\maddox\il2\game\Main3DBridge.class',
-        r'out_mod\6C333082A95FC852'
+        os.path.join(out_dir, '6C333082A95FC852')
     )
     patch_flightmodelmain(
-        os.path.join(xtd, '294ABC86A89FAEB4'),
-        r'out_mod\294ABC86A89FAEB4'
+        os.path.join(src_dir, '294ABC86A89FAEB4'),
+        os.path.join(out_dir, '294ABC86A89FAEB4')
     )

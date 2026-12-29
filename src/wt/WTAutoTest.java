@@ -5,40 +5,60 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.PrintWriter;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+
+import com.maddox.JGP.Point3d;
+import com.maddox.JGP.Vector3d;
+import com.maddox.il2.engine.Orient;
+import com.maddox.il2.fm.FlightModelMain;
 
 /**
- * 8-Stage Automated In-Game Calibration Benchmark (~18 seconds, heading & altitude neutral).
- * Triggered when "WTMouseAim/run_test.txt" exists. Writes quantitative scorecard
- * to "WTMouseAim_score.txt" with RUN_ID handshake for closed-loop automated optimization.
+ * 9-Stage Sim-Time Automated In-Game Calibration & Graphing Harness (Java 1.3.1).
+ *
+ * Uses in-game simulation time (Time.current()) so 1x / 4x / 8x / 16x / 32x time compression
+ * executes the EXACT same 0.030s physics ticks. Resets aircraft state cleanly before each run
+ * (Z=2200m, level wings, heading=0, speed=108 m/s ~ 389 km/h) and logs every physics tick to
+ * WTMouseAim_trace.csv for external Python graphing + WTMouseAim_score.txt for optimization.
  */
 public class WTAutoTest {
     private boolean running = false;
-    private long startMs = 0L;
+    private long startSimMs = 0L;
     private double baseAz = 0.0;
     private double basePitch = 0.0;
     private String runId = "0";
 
-    private static final int NUM_STAGES = 9;
+    private static final double SETTLE_LEAD_SEC = 0.80;
+    private static final int NUM_STAGES = 16;
     private static final String[] STAGE_NAMES = new String[] {
-        "01_PitchUp15",
-        "02_PitchDown15",
-        "03_LevelRecov",
-        "04_FineRight6",
-        "05_FineLeft6",
-        "06_Right25_Dn10",
-        "07_Return_Up10",
-        "08_RightTurn45",
-        "09_LeftTurn45"
+        "01_FinePitchUp5",
+        "02_FinePitchDn5",
+        "03_FineRight6",
+        "04_FineLeft6",
+        "05_PitchUp18",
+        "06_PitchDn18",
+        "07_LevelRecov",
+        "08_DiagR30_Dn12",
+        "09_DiagL30_Up12",
+        "10_DiagL30_Dn12",
+        "11_DiagR30_Up10",
+        "12_HardRight45",
+        "13_HardLeft45",
+        "14_SustRight90",
+        "15_SustLeft90",
+        "16_FineSettle"
     };
     private static final double[] STAGE_END_SEC = new double[] {
-        3.0, 6.0, 8.5, 11.5, 14.5, 18.3, 22.1, 26.5, 30.9
+        2.4, 5.0, 7.6, 10.2, 13.2, 16.4, 19.2, 22.8,
+        26.6, 30.2, 34.0, 37.8, 41.6, 46.8, 52.2, 54.7
     };
-    // Symmetric offsets: net heading change = 0, net pitch change ~ 0 (symmetric 9-stage benchmark)
     private static final double[] STAGE_DAZ_DEG = new double[] {
-        0.0, 0.0, 0.0, -6.0, 0.0, -25.0, 0.0, -45.0, 0.0
+        0.0, 0.0, -6.0, 0.0, 0.0, 0.0, 0.0, -30.0,
+        0.0, 30.0, 0.0, -45.0, 0.0, -90.0, 0.0, -4.0
     };
     private static final double[] STAGE_DPITCH_DEG = new double[] {
-        15.0, -15.0, 0.0, 0.0, 0.0, -10.0, 0.0, 0.0, 0.0
+        5.0, -5.0, 0.0, 0.0, 18.0, -18.0, 0.0, -12.0,
+        12.0, -12.0, 10.0, 0.0, 0.0, 0.0, 0.0, 2.0
     };
 
     private int curStage = -1;
@@ -50,22 +70,35 @@ public class WTAutoTest {
     private double[] maxOvershoot = new double[NUM_STAGES];
     private int[] finalSamples = new int[NUM_STAGES];
     private double[] minErrSeen = new double[NUM_STAGES];
-    private long lastPollMs = 0L;
+    private long lastPollRealMs = 0L;
+
+    private PrintWriter traceWriter = null;
+    private int traceFlushTick = 0;
+    private boolean resetReflectDone = false;
+    private Method fmSetM = null;
+    private Constructor vec3fCtor = null;
+    private double anchorX = 0.0;
+    private double anchorY = 0.0;
+    private boolean hasAnchor = false;
 
     public boolean isRunning() {
         return running;
     }
 
-    public boolean checkTrigger(long nowMs, double curAz, double curPitch, float altMeters, WTInstructor inst) {
+    public boolean checkTrigger(long nowSimMs, long nowRealMs, FlightModelMain fm, WTInstructor inst) {
         if (running) return true;
-        if ((nowMs - lastPollMs) < 100L) return false;
-        lastPollMs = nowMs;
-        File trig = new File("WTMouseAim/run_test.txt");
-        if (trig.exists()) {
+        if ((nowRealMs - lastPollRealMs) < 100L) return false;
+        lastPollRealMs = nowRealMs;
+        File trig = new File("WTMouseAim/runtime/run_test.txt");
+        if (!trig.exists()) {
+            trig = new File("WTMouseAim/run_test.txt");
+        }
+        if (trig.exists() && trig.length() > 0L) {
             String id = readTrim(trig);
+            if (id == null || id.length() == 0) return false;
             try { trig.delete(); } catch (Throwable ignore) {}
             inst.reloadGains();
-            start(nowMs, curAz, curPitch, altMeters, id);
+            start(nowSimMs, fm, id, inst);
             return true;
         }
         return false;
@@ -84,19 +117,52 @@ public class WTAutoTest {
         } finally {
             if (br != null) { try { br.close(); } catch (Throwable ignore) {} }
         }
-        return "0";
+        return null;
     }
 
-    private void start(long nowMs, double curAz, double curPitch, float altMeters, String id) {
+    private void resetAircraftState(FlightModelMain fm, WTInstructor inst) {
+        if (fm == null) return;
+        try {
+            if (!resetReflectDone) {
+                resetReflectDone = true;
+                Class p3dCls = Class.forName("com.maddox.JGP.Point3d");
+                Class orCls = Class.forName("com.maddox.il2.engine.Orient");
+                Class v3fCls = Class.forName("com.maddox.JGP.Vector3f");
+                Class fmCls = Class.forName("com.maddox.il2.fm.FlightModelMain");
+                fmSetM = fmCls.getMethod("set", new Class[] { p3dCls, orCls, v3fCls });
+                vec3fCtor = v3fCls.getConstructor(new Class[] { Float.TYPE, Float.TYPE, Float.TYPE });
+            }
+            if (!hasAnchor && fm.Loc != null) {
+                anchorX = fm.Loc.x;
+                anchorY = fm.Loc.y;
+                hasAnchor = true;
+            }
+            if (fmSetM != null && vec3fCtor != null && hasAnchor) {
+                Point3d pt = new Point3d(anchorX, anchorY, 2200.0);
+                Orient or = new Orient(0.0f, 0.0f, 0.0f);
+                Object vel = vec3fCtor.newInstance(new Object[] { new Float(108.0f), new Float(0.0f), new Float(0.0f) });
+                fmSetM.invoke(fm, new Object[] { pt, or, vel });
+            }
+            Vector3d fmW = fm.getW();
+            if (fmW != null) {
+                fmW.set(0.0, 0.0, 0.0);
+            }
+        } catch (Throwable ignore) {
+        } finally {
+            inst.reset();
+        }
+    }
+
+    private void start(long nowSimMs, FlightModelMain fm, String id, WTInstructor inst) {
         running = true;
-        startMs = nowMs;
-        baseAz = curAz;
-        // Keep altitude safely in [1600m, 3400m] even with descending diagonal stages
-        if (altMeters < 1600.0f) basePitch = Math.toRadians(7.0);
-        else if (altMeters > 3400.0f) basePitch = Math.toRadians(-4.0);
-        else basePitch = Math.toRadians(1.5);
+        startSimMs = nowSimMs;
         runId = id;
         curStage = -1;
+
+        resetAircraftState(fm, inst);
+        baseAz = 0.0;
+        basePitch = 0.0;
+
         for (int i = 0; i < NUM_STAGES; i++) {
             timeTo2Deg[i] = -1.0;
             timeTo05Deg[i] = -1.0;
@@ -106,12 +172,31 @@ public class WTAutoTest {
             finalSamples[i] = 0;
             minErrSeen[i] = 999.0;
         }
+
+        closeTrace();
+        try {
+            new File("WTMouseAim/runtime").mkdirs();
+            traceWriter = new PrintWriter(new FileWriter("WTMouseAim/runtime/trace.csv", false));
+            traceWriter.println("sim_t,stage,ias,alt,aoa,aoa_crit,aos,bank_deg,aim_az,aim_el,nose_az,nose_el,tot_err,p_err,y_err,p_rate,y_rate,r_rate,elev,ail,rud");
+            traceWriter.flush();
+        } catch (Throwable ignore) {
+            traceWriter = null;
+        }
     }
 
-    public boolean step(long nowMs, WTInstructor inst, double[] outAngles) {
+    public boolean step(long nowSimMs, FlightModelMain fm, WTInstructor inst, double[] outAngles) {
         if (!running) return false;
-        double elapsed = (double) (nowMs - startMs) * 0.001;
+        double rawElapsed = (double) (nowSimMs - startSimMs) * 0.001;
 
+        // Initial 0.8s level-flight settle lead-in after state reset
+        if (rawElapsed < SETTLE_LEAD_SEC) {
+            outAngles[0] = baseAz;
+            outAngles[1] = basePitch;
+            writeTraceRow(rawElapsed - SETTLE_LEAD_SEC, "00_Settle", fm, inst, outAngles[0], outAngles[1]);
+            return true;
+        }
+
+        double elapsed = rawElapsed - SETTLE_LEAD_SEC;
         int st = -1;
         for (int i = 0; i < NUM_STAGES; i++) {
             if (elapsed < STAGE_END_SEC[i]) {
@@ -135,19 +220,19 @@ public class WTAutoTest {
         outAngles[0] = wrapAngle(baseAz + Math.toRadians(STAGE_DAZ_DEG[st]));
         outAngles[1] = basePitch + Math.toRadians(STAGE_DPITCH_DEG[st]);
 
+        writeTraceRow(elapsed, STAGE_NAMES[st], fm, inst, outAngles[0], outAngles[1]);
+
         if (stageT > 0.06) {
             double err = inst.lastTotalErrDeg;
             if (err < minErrSeen[st]) minErrSeen[st] = err;
             if (timeTo2Deg[st] < 0.0 && err <= 2.0) timeTo2Deg[st] = stageT;
             if (timeTo05Deg[st] < 0.0 && err <= 0.5) timeTo05Deg[st] = stageT;
 
-            // True overshoot: max bounce-back AFTER reaching within 0.5 deg of target
             if (minErrSeen[st] < 0.5) {
                 double bounce = err - minErrSeen[st];
                 if (bounce > maxOvershoot[st]) maxOvershoot[st] = bounce;
             }
 
-            // Final 1.2s settling window (gives plenty of time to stabilize and catches slow oscillations)
             if (stageT >= stageDur - 1.20) {
                 finalErrSum[st] += err;
                 finalSamples[st]++;
@@ -159,11 +244,57 @@ public class WTAutoTest {
         return true;
     }
 
+    private void writeTraceRow(double simT, String stage, FlightModelMain fm, WTInstructor inst, double aimAz, double aimEl) {
+        if (traceWriter == null || fm == null) return;
+        try {
+            double bankDeg = (fm.Or != null) ? (double) fm.Or.getKren() : 0.0;
+            StringBuffer sb = new StringBuffer(192);
+            sb.append(fmt(simT)).append(',').append(stage).append(',');
+            sb.append(fmt((double) fm.getSpeedKMH())).append(',');
+            sb.append(fmt((double) fm.getAltitude())).append(',');
+            sb.append(fmt((double) fm.getAOA())).append(',');
+            sb.append(fmt((double) fm.AOA_Crit)).append(',');
+            sb.append(fmt((double) fm.getAOS())).append(',');
+            sb.append(fmt(bankDeg)).append(',');
+            sb.append(fmt(Math.toDegrees(aimAz))).append(',');
+            sb.append(fmt(Math.toDegrees(aimEl))).append(',');
+            sb.append(fmt(inst.lastNoseAzDeg)).append(',');
+            sb.append(fmt(inst.lastNoseElDeg)).append(',');
+            sb.append(fmt(inst.lastTotalErrDeg)).append(',');
+            sb.append(fmt(inst.lastPitchErrDeg)).append(',');
+            sb.append(fmt(inst.lastYawErrDeg)).append(',');
+            sb.append(fmt(inst.lastPitchRateDeg)).append(',');
+            sb.append(fmt(inst.lastYawRateDeg)).append(',');
+            sb.append(fmt(inst.lastRollRateDeg)).append(',');
+            sb.append(fmt3((double) inst.lastElevator)).append(',');
+            sb.append(fmt3((double) inst.lastAileron)).append(',');
+            sb.append(fmt3((double) inst.lastRudder));
+            traceWriter.println(sb.toString());
+            traceFlushTick++;
+            if ((traceFlushTick & 15) == 0) {
+                traceWriter.flush();
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private void closeTrace() {
+        if (traceWriter != null) {
+            try {
+                traceWriter.flush();
+                traceWriter.close();
+            } catch (Throwable ignore) {}
+            traceWriter = null;
+        }
+    }
+
     private void finish() {
         running = false;
+        closeTrace();
         PrintWriter pw = null;
         try {
-            pw = new PrintWriter(new FileWriter("WTMouseAim_score.txt", false));
+            new File("WTMouseAim/runtime").mkdirs();
+            pw = new PrintWriter(new FileWriter("WTMouseAim/runtime/score.txt", false));
             pw.println("Stage,TimeTo2Deg,TimeTo05Deg,FinalAvgErrDeg,FinalMaxWobbleDegS,OvershootDeg,MinErrDeg");
             double sumT2 = 0.0, sumT05 = 0.0, sumErr = 0.0, sumWob = 0.0, sumOv = 0.0, sumMin = 0.0;
             for (int i = 0; i < NUM_STAGES; i++) {
@@ -215,6 +346,21 @@ public class WTAutoTest {
         StringBuffer sb = new StringBuffer();
         if (neg) sb.append('-');
         sb.append(w).append('.');
+        if (f < 10L) sb.append('0');
+        sb.append(f);
+        return sb.toString();
+    }
+
+    private static String fmt3(double v) {
+        long scaled = Math.round(v * 1000.0);
+        boolean neg = scaled < 0L;
+        if (neg) scaled = -scaled;
+        long w = scaled / 1000L;
+        long f = scaled % 1000L;
+        StringBuffer sb = new StringBuffer();
+        if (neg) sb.append('-');
+        sb.append(w).append('.');
+        if (f < 100L) sb.append('0');
         if (f < 10L) sb.append('0');
         sb.append(f);
         return sb.toString();

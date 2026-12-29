@@ -28,19 +28,13 @@ public class WTConfig {
     public boolean zoomToggle = false;
     public boolean dynamicF2FOV = true;
     public float speedFOVMax = 8.0f;
-    public float gForceFOVMax = 2.5f;
-    public float accelFOVMax = 1.5f;
-    public float gunFOVPunch = 0.0f;
 
     public float convergenceDist = 350.0f;
     public float instructorStrength = 1.0f;
     public float autoLevelStrength = 1.0f;
-    public boolean stallProtection = false;
-    public float aoaMarginDeg = 2.5f;
 
     public boolean autoFireOnLMB = true;
     public boolean scrollThrottle = true;
-    public float scrollThrottleStep = 0.05f;
 
     // Virtual key codes (matching IL-2 VK / ASCII uppercase)
     public int toggleKey = 77;     // M
@@ -63,10 +57,25 @@ public class WTConfig {
 
     public void loadOrCreate(String path) {
         File f = new File(path);
+        File parent = f.getParentFile();
+        if (parent != null) {
+            try { parent.mkdirs(); } catch (Throwable ignore) {}
+        }
         if (!f.exists()) {
+            // Migrate legacy root MouseAim.ini if present
+            File legacy = new File("MouseAim.ini");
+            if (legacy.exists() && !legacy.getAbsolutePath().equals(f.getAbsolutePath())) {
+                readFromFile(legacy);
+                writeDefault(f);
+                return;
+            }
             writeDefault(f);
             return;
         }
+        readFromFile(f);
+    }
+
+    private void readFromFile(File f) {
         BufferedReader br = null;
         try {
             br = new BufferedReader(new FileReader(f));
@@ -112,17 +121,11 @@ public class WTConfig {
             else if ("ZoomToggle".equalsIgnoreCase(k)) zoomToggle = parseBool(v);
             else if ("DynamicF2FOV".equalsIgnoreCase(k)) dynamicF2FOV = parseBool(v);
             else if ("SpeedFOVMax".equalsIgnoreCase(k)) speedFOVMax = Float.parseFloat(v);
-            else if ("GForceFOVMax".equalsIgnoreCase(k)) gForceFOVMax = Float.parseFloat(v);
-            else if ("AccelFOVMax".equalsIgnoreCase(k)) accelFOVMax = Float.parseFloat(v);
-            else if ("GunFOVPunch".equalsIgnoreCase(k)) gunFOVPunch = Float.parseFloat(v);
             else if ("ConvergenceDistance".equalsIgnoreCase(k)) convergenceDist = Float.parseFloat(v);
             else if ("InstructorStrength".equalsIgnoreCase(k)) instructorStrength = Float.parseFloat(v);
             else if ("AutoLevelStrength".equalsIgnoreCase(k)) autoLevelStrength = Float.parseFloat(v);
-            else if ("StallProtection".equalsIgnoreCase(k)) stallProtection = parseBool(v);
-            else if ("AoAMarginDeg".equalsIgnoreCase(k)) aoaMarginDeg = Float.parseFloat(v);
             else if ("AutoFireOnLMB".equalsIgnoreCase(k)) autoFireOnLMB = parseBool(v);
             else if ("ScrollThrottle".equalsIgnoreCase(k)) scrollThrottle = parseBool(v);
-            else if ("ScrollThrottleStep".equalsIgnoreCase(k)) scrollThrottleStep = Float.parseFloat(v);
             else if ("ToggleKey".equalsIgnoreCase(k)) toggleKey = parseKey(v, toggleKey);
             else if ("FreeLookKey".equalsIgnoreCase(k)) freeLookKey = parseKey(v, freeLookKey);
             else if ("ZoomKey".equalsIgnoreCase(k)) zoomKey = parseKey(v, zoomKey);
@@ -164,60 +167,54 @@ public class WTConfig {
     private void writeDefault(File f) {
         PrintWriter pw = null;
         try {
-            pw = new PrintWriter(new FileWriter(f));
-            pw.println("; 3D Mouse Aim Mod Configuration for IL-2 Sturmovik 1946");
+            pw = new PrintWriter(new FileWriter(f.getPath(), false));
+            pw.println("; Mouse Aim Mod Configuration for IL-2 Sturmovik 1946");
             pw.println("[MouseAim]");
-            pw.println("EnabledByDefault=1");
-            pw.println("MouseSensitivityX=0.14");
-            pw.println("MouseSensitivityY=0.14");
-            pw.println("F1FreeLookSensitivity=0.35");
-            pw.println("InvertMouseY=0");
-            pw.println("ZoomSensitivityScale=0.45");
+            pw.println(enabledByDefault ? "EnabledByDefault=1" : "EnabledByDefault=0");
+            writeKVF(pw, "MouseSensitivityX", mouseSensX);
+            writeKVF(pw, "MouseSensitivityY", mouseSensY);
+            writeKVF(pw, "F1FreeLookSensitivity", f1FreeLookSens);
+            pw.println(invertMouseY ? "InvertMouseY=1" : "InvertMouseY=0");
+            writeKVF(pw, "ZoomSensitivityScale", zoomSensScale);
             pw.println("");
             pw.println("[Camera]");
-            pw.println("CameraDistance=17.5");
-            pw.println("CameraHeight=3.8");
-            pw.println("CameraSmoothness=14.0");
-            pw.println("NormalFOV=85.0");
-            pw.println("CockpitFOV=120.0");
-            pw.println("GunnerFOV=100.0");
-            pw.println("ZoomFOV=35.0");
-            pw.println("ZoomSpeed=12.0");
-            pw.println("ZoomToggle=0");
-            pw.println("DynamicF2FOV=1");
-            pw.println("SpeedFOVMax=8.0");
-            pw.println("GForceFOVMax=2.5");
-            pw.println("AccelFOVMax=1.5");
-            pw.println("GunFOVPunch=0.0");
+            writeKVF(pw, "CameraDistance", cameraDistance);
+            writeKVF(pw, "CameraHeight", cameraHeight);
+            writeKVF(pw, "CameraSmoothness", cameraSmoothness);
+            writeKVF(pw, "NormalFOV", normalFOV);
+            writeKVF(pw, "CockpitFOV", cockpitFOV);
+            writeKVF(pw, "GunnerFOV", gunnerFOV);
+            writeKVF(pw, "ZoomFOV", zoomFOV);
+            writeKVF(pw, "ZoomSpeed", zoomSpeed);
+            pw.println(zoomToggle ? "ZoomToggle=1" : "ZoomToggle=0");
+            pw.println(dynamicF2FOV ? "DynamicF2FOV=1" : "DynamicF2FOV=0");
+            writeKVF(pw, "SpeedFOVMax", speedFOVMax);
             pw.println("");
             pw.println("[Instructor]");
-            pw.println("ConvergenceDistance=350.0");
-            pw.println("InstructorStrength=1.0");
-            pw.println("AutoLevelStrength=1.0");
-            pw.println("StallProtection=1");
-            pw.println("AoAMarginDeg=2.5");
-            pw.println("InvertElevator=0");
-            pw.println("InvertAileron=0");
-            pw.println("InvertRudder=0");
+            writeKVF(pw, "ConvergenceDistance", convergenceDist);
+            writeKVF(pw, "InstructorStrength", instructorStrength);
+            writeKVF(pw, "AutoLevelStrength", autoLevelStrength);
+            pw.println(invertElevator ? "InvertElevator=1" : "InvertElevator=0");
+            pw.println(invertAileron ? "InvertAileron=1" : "InvertAileron=0");
+            pw.println(invertRudder ? "InvertRudder=1" : "InvertRudder=0");
             pw.println("");
             pw.println("[Controls]");
-            pw.println("AutoFireOnLMB=1");
-            pw.println("ScrollThrottle=1");
-            pw.println("ScrollThrottleStep=0.05");
-            pw.println("ToggleKey=M");
-            pw.println("FreeLookKey=C");
-            pw.println("ZoomKey=Z");
-            pw.println("PitchDownKey=W");
-            pw.println("PitchUpKey=S");
-            pw.println("RollLeftKey=Q");
-            pw.println("RollRightKey=E");
-            pw.println("YawLeftKey=A");
-            pw.println("YawRightKey=D");
+            pw.println(autoFireOnLMB ? "AutoFireOnLMB=1" : "AutoFireOnLMB=0");
+            pw.println(scrollThrottle ? "ScrollThrottle=1" : "ScrollThrottle=0");
+            writeKVKey(pw, "ToggleKey", toggleKey);
+            writeKVKey(pw, "FreeLookKey", freeLookKey);
+            writeKVKey(pw, "ZoomKey", zoomKey);
+            writeKVKey(pw, "PitchDownKey", pitchDownKey);
+            writeKVKey(pw, "PitchUpKey", pitchUpKey);
+            writeKVKey(pw, "RollLeftKey", rollLeftKey);
+            writeKVKey(pw, "RollRightKey", rollRightKey);
+            writeKVKey(pw, "YawLeftKey", yawLeftKey);
+            writeKVKey(pw, "YawRightKey", yawRightKey);
             pw.println("");
             pw.println("[HUD]");
-            pw.println("HudCircleRadius=24.0");
-            pw.println("HudReticleSize=10.0");
-            pw.println("ShowHudStatus=1");
+            writeKVF(pw, "HudCircleRadius", hudCircleRadius);
+            writeKVF(pw, "HudReticleSize", hudReticleSize);
+            pw.println(showHudStatus ? "ShowHudStatus=1" : "ShowHudStatus=0");
             pw.flush();
         } catch (Throwable ignore) {
         } finally {
@@ -225,5 +222,22 @@ public class WTConfig {
                 try { pw.close(); } catch (Throwable ignore) {}
             }
         }
+    }
+
+    private static void writeKVF(PrintWriter pw, String k, float v) {
+        StringBuffer sb = new StringBuffer(40);
+        sb.append(k).append('=').append(v);
+        pw.println(sb.toString());
+    }
+
+    private static void writeKVKey(PrintWriter pw, String k, int vk) {
+        StringBuffer sb = new StringBuffer(32);
+        sb.append(k).append('=');
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+            sb.append((char) vk);
+        } else {
+            sb.append(vk);
+        }
+        pw.println(sb.toString());
     }
 }

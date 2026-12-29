@@ -8,4 +8,8 @@ public class Controls {
     public boolean bHasElevatorControl;
     public boolean bHasAileronControl;
     public boolean bHasRudderControl;
+    public float getRudder() { return RudderControl; }
+    public float getElevator() { return ElevatorControl; }
+    public float getAileron() { return AileronControl; }
+    public float getTrimRudderControl() { return 0.0f; }
 }

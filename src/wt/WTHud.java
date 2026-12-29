@@ -12,10 +12,10 @@ import com.maddox.il2.game.Main3D;
 import com.maddox.il2.objects.air.Aircraft;
 
 /**
- * 3D Mouse Aim HUD Renderer (Java 1.3.1 compatible).
+ * 1:1 3D Mouse Aim Mouse Aim HUD Renderer (Java 1.3.1 compatible).
  *
  * Draws:
- *  1. Simple white Aiming Circle + 4 cardinal ticks + center dot at the 3D aim point
+ *  1. Large white 3D Mouse Aim Aiming Circle + 4 cardinal ticks + center dot at the 3D aim point
  *  2. Crisp Aircraft Nose / Boresight '+' Crosshair at the aircraft's forward convergence point
  *  3. Off-screen directional indicator chevron when aim point is outside viewport (e.g. Free Look)
  *  4. Subtle status toast (MOUSE AIM ON/OFF, FREE LOOK, INSTRUCTOR)
@@ -129,7 +129,7 @@ public class WTHud {
                 drawCrosshair(nx, ny, sz, gap, 1.5f, COL_NOSE, matFlags);
             }
 
-            // Draw simple crisp aiming circle (subtle dark backing + white ring)
+            // Draw simple crisp 3D Mouse Aim aiming circle (subtle dark backing + white ring)
             if (aimVis) {
                 float ax = (float) aimScr.x;
                 float ay = (float) aimScr.y;
