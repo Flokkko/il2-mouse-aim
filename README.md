@@ -6,20 +6,27 @@
 - IL-2 Sturmovik 1946 (4.12.2m) with SAS ModAct 5.x or B.A.T. 4.x (`#SAS`, `#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
 - JDK 8+ (`javac`, `jar`) and Python 3
 
+## Folder Layout
+This repository is structured directly as your `<IL-2>\WTMouseAim\` folder:
+- `Launch Workbench.bat` — 60 FPS live telemetry, gain sliders, bulk-paste, and black-box optimizer UI
+- `MouseAim.ini` — sensitivity, FOV, camera distance/height, and keybinds
+- `planes\<PLANE_ID>.ini` — per-aircraft controller parameter files (auto-loaded & auto-created per plane)
+- `presets\` — saved UI preset slots
+- `tools\` — Java source (`src\wt\`), `build_mod.bat`, `patch_il2.py`, and Python workbench/optimizer scripts
+
 ## Build & Install
 
-1. First-time setup (generates `00_WTMouseAim` bridge from your local `XTD` / `STD` files):
+1. Clone or copy this repository into `<IL-2 1946>\WTMouseAim\`.
+2. First-time setup (generates the `00_WTMouseAim` bridge from your local `XTD` / `STD` files):
    ```powershell
    $env:IL2_DIR = "C:\Program Files (x86)\Steam\steamapps\common\IL 2 Sturmovik 1946"
-   python scripts\patch_il2.py
+   python tools\patch_il2.py
    ```
-
-2. Build and install (hot-reloads live if IL-2 is running):
+3. Build & hot-deploy `wtmouseaim.jar`:
    ```powershell
-   .\build.ps1 -Install -IL2Dir "C:\Program Files (x86)\Steam\steamapps\common\IL 2 Sturmovik 1946"
+   tools\build_mod.bat
    ```
-
-3. Recommended `conf.ini` (`[rts]`):
+4. Recommended `conf.ini` (`[rts]`):
    ```ini
    mouseUse=1
    DisableIME=1
@@ -38,11 +45,6 @@
 | **Q / E** | Roll Left / Right |
 | **W / S** | Pitch Down / Up |
 | **A / D** | Rudder Left / Right |
-
-## Configuration & Per-Aircraft Tuning
-- `WTMouseAim\MouseAim.ini` — sensitivity, FOV, camera height/distance, keybindings
-- `WTMouseAim\planes\<PLANE_ID>.ini` — per-aircraft controller parameters (auto-loaded / auto-created per aircraft)
-- `tools\live_graph.py` — 60 FPS telemetry workbench, live gain sliders, bulk-paste across aircraft variants, and automated black-box optimizer (`tools\optimize_gains.py`)
 
 ## License
 MIT — see [LICENSE](LICENSE).

@@ -1,13 +1,14 @@
-build/
-out_mod/
-*.class
-*.jar
-*.csv
-*_score.txt
-*_hookpilot.txt
-*.metadata.json
-test_MouseAim.ini
-__pycache__/
+# Runtime logs, telemetry & hot-reload temp jars
+runtime/
+presets/best_opt/
+wtmouseaim.jar
+_active_*.jar
+
+# Build outputs & Python cache
+tools/build/
+tools/build_mod/
+tools/build_stubs/
+**/__pycache__/
 *.pyc
-.DS_Store
-Thumbs.db
+*.class
+*.log
