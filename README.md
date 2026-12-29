@@ -21,7 +21,7 @@ tuning usually goes like:
 
 tuning .ini's for each plane can be found in the /planes folder
 
-(theres also a batch autotune feature, but ill leave you to figure that one out :))) )
+(theres also a batch autotune feature, but ill leave that one for you to figure out :))) )
 
 ## Requirements
 - **IL-2 Sturmovik 1946 (4.12.2m)** with **SAS ModAct 5.x** (`#SAS`) or **B.A.T. 4.x** (`#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
