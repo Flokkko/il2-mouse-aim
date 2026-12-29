@@ -19,6 +19,8 @@ tuning usually goes like:
 8. ???
 9. profit $$$
 
+tuning .ini's for each plane can be found in the /planes folder
+
 (theres also a batch autotune feature, but ill leave you to figure that one out :))) )
 
 ## Requirements
