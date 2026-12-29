@@ -9,6 +9,8 @@
 
 ## Install (Normal ModAct & B.A.T.)
 
+![Download & Install](docs/install.gif)
+
 1. Download or clone this repository into your IL-2 1946 root directory as **`WTMouseAim\`** (e.g. `...\IL 2 Sturmovik 1946\WTMouseAim\`).
 2. Double-click **`Install.bat`** inside `WTMouseAim\`.
    - Automatically detects and patches **SAS ModAct** (`#SAS\00_WTMouseAim\`) and/or all installed **B.A.T.** modules (`#WAW3\!00_WTMouseAim\`, `#DOF3\!00_WTMouseAim\`, `#TGA3\!00_WTMouseAim\`, `#JTW3\!00_WTMouseAim\`) from your local game files.
