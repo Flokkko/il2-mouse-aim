@@ -10,4 +10,5 @@ tools/build_stubs/
 **/__pycache__/
 *.pyc
 *.class
+!tools/bridge/Main3DBridge.class
 *.log

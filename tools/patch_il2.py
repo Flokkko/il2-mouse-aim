@@ -338,16 +338,105 @@ def patch_flightmodelmain(fm_in, fm_out):
     fm.save(fm_out)
     print(f'Patched FlightModelMain -> {fm_out} (CP size={len(fm.cp)})')
 
+MAIN3D_HASH = '6C333082A95FC852'
+FM_HASH = '294ABC86A89FAEB4'
+
+
+def find_module_sources(mod_dir):
+    """Find unpatched Main3D and FlightModelMain inside a module (#SAS or B.A.T. #WAW3/#DOF3/#TGA3/#JTW3)."""
+    main3d_candidates = [
+        os.path.join(mod_dir, 'Classes-BAT', 'com', 'maddox', 'il2', 'game', 'Main3D.class'),
+        os.path.join(mod_dir, 'XTD', MAIN3D_HASH),
+        os.path.join(mod_dir, 'STD', 'com', 'maddox', 'il2', 'game', 'Main3D.class'),
+    ]
+    fm_candidates = [
+        os.path.join(mod_dir, 'Classes-BAT', 'com', 'maddox', 'il2', 'fm', 'FlightModelMain.class'),
+        os.path.join(mod_dir, 'XTD', FM_HASH),
+        os.path.join(mod_dir, 'STD', 'com', 'maddox', 'il2', 'fm', 'FlightModelMain.class'),
+    ]
+    m3d = next((p for p in main3d_candidates if os.path.isfile(p)), None)
+    fm = next((p for p in fm_candidates if os.path.isfile(p)), None)
+    return m3d, fm
+
+
+def auto_install(il2_dir, bridge_cls):
+    if not os.path.isfile(bridge_cls):
+        raise FileNotFoundError(f'Precompiled bridge class not found: {bridge_cls}')
+    if not os.path.isdir(il2_dir):
+        raise FileNotFoundError(f'IL-2 directory not found: {il2_dir}')
+
+    # Discover all #SAS and B.A.T. (#DOF*, #TGA*, #WAW*, #JTW*, or any #* with Classes-BAT/XTD) modules
+    targets = []
+    for name in sorted(os.listdir(il2_dir)):
+        mod_path = os.path.join(il2_dir, name)
+        if not os.path.isdir(mod_path) or not name.startswith('#'):
+            continue
+        m3d, fm = find_module_sources(mod_path)
+        if m3d and fm:
+            is_bat = os.path.isdir(os.path.join(mod_path, 'Classes-BAT')) or name.upper() != '#SAS'
+            out_folder = '!00_WTMouseAim' if is_bat else '00_WTMouseAim'
+            targets.append((name, m3d, fm, os.path.join(mod_path, out_folder)))
+
+    if not targets:
+        print(f'ERROR: No SAS ModAct (#SAS\\XTD) or B.A.T. (#WAW3/#DOF3/#TGA3/#JTW3\\Classes-BAT) modules found in:')
+        print(f'  {il2_dir}')
+        print('Make sure the WTMouseAim folder is placed directly inside your IL-2 Sturmovik 1946 root directory.')
+        sys.exit(1)
+
+    print(f'IL-2 Root: {il2_dir}')
+    print(f'Bridge:    {bridge_cls}')
+    print(f'Detected {len(targets)} module(s): ' + ', '.join(t[0] for t in targets))
+    print('')
+
+    for mod_name, m3d_in, fm_in, out_dir in targets:
+        os.makedirs(out_dir, exist_ok=True)
+        print(f'[{mod_name}] -> {os.path.relpath(out_dir, il2_dir)}')
+        transplant_bridge_into_main3d(m3d_in, bridge_cls, os.path.join(out_dir, MAIN3D_HASH))
+        patch_flightmodelmain(fm_in, os.path.join(out_dir, FM_HASH))
+        print('')
+
+    # Check conf.ini mouseUse setting
+    conf_path = os.path.join(il2_dir, 'conf.ini')
+    if os.path.isfile(conf_path):
+        try:
+            with open(conf_path, 'r', encoding='latin-1', errors='ignore') as f:
+                conf_txt = f.read()
+            if 'mouseUse=1' not in conf_txt:
+                print('NOTE: In conf.ini under [rts], set mouseUse=1 for clean Alt-Tab & mouse lock.')
+        except Exception:
+            pass
+    print('SUCCESS! Mouse Aim bridge installed for all detected modules.')
+
+
 if __name__ == '__main__':
-    src_dir = sys.argv[1] if len(sys.argv) > 1 else r'D:\SteamLibrary\steamapps\common\IL 2 Sturmovik 1946\#SAS\XTD'
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else 'out_mod'
-    os.makedirs(out_dir, exist_ok=True)
-    transplant_bridge_into_main3d(
-        os.path.join(src_dir, '6C333082A95FC852'),
-        r'build_bridge\com\maddox\il2\game\Main3DBridge.class',
-        os.path.join(out_dir, '6C333082A95FC852')
-    )
-    patch_flightmodelmain(
-        os.path.join(src_dir, '294ABC86A89FAEB4'),
-        os.path.join(out_dir, '294ABC86A89FAEB4')
-    )
+    here = os.path.dirname(os.path.abspath(__file__))
+    default_bridge = os.path.join(here, 'bridge', 'Main3DBridge.class')
+
+    # Legacy manual mode: python patch_il2.py <src_dir> <out_dir> [bridge.class]
+    if len(sys.argv) >= 3 and not sys.argv[1].startswith('--'):
+        src_dir = sys.argv[1]
+        out_dir = sys.argv[2]
+        bridge_cls = sys.argv[3] if len(sys.argv) >= 4 else default_bridge
+        os.makedirs(out_dir, exist_ok=True)
+        m3d_in = os.path.join(src_dir, MAIN3D_HASH)
+        if not os.path.isfile(m3d_in):
+            m3d_in = os.path.join(src_dir, 'com', 'maddox', 'il2', 'game', 'Main3D.class')
+        fm_in = os.path.join(src_dir, FM_HASH)
+        if not os.path.isfile(fm_in):
+            fm_in = os.path.join(src_dir, 'com', 'maddox', 'il2', 'fm', 'FlightModelMain.class')
+        transplant_bridge_into_main3d(m3d_in, bridge_cls, os.path.join(out_dir, MAIN3D_HASH))
+        patch_flightmodelmain(fm_in, os.path.join(out_dir, FM_HASH))
+    else:
+        il2_dir = os.environ.get('IL2_DIR', '')
+        if len(sys.argv) >= 2 and sys.argv[1] != '--auto':
+            il2_dir = sys.argv[1]
+        if not il2_dir:
+            # Auto-detect from <IL-2>\WTMouseAim\tools\patch_il2.py
+            cand = os.path.dirname(os.path.dirname(here))
+            if os.path.isfile(os.path.join(cand, 'il2fb.exe')) or os.path.isdir(os.path.join(cand, '#SAS')):
+                il2_dir = cand
+        if not il2_dir:
+            print('Usage: place WTMouseAim inside your IL-2 1946 folder and run Install.bat,')
+            print('       or pass your IL-2 folder: python tools\\patch_il2.py "C:\\path\\to\\IL 2 Sturmovik 1946"')
+            sys.exit(1)
+        auto_install(il2_dir, default_bridge)

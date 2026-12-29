@@ -3,48 +3,48 @@
 ![3D Mouse Aim in-game preview](docs/preview.gif)
 
 ## Requirements
-- IL-2 Sturmovik 1946 (4.12.2m) with SAS ModAct 5.x or B.A.T. 4.x (`#SAS`, `#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
-- JDK 8+ (`javac`, `jar`) and Python 3
+- **IL-2 Sturmovik 1946 (4.12.2m)** with **SAS ModAct 5.x** (`#SAS`) or **B.A.T. 4.x** (`#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
+- **Python 3** (for `Install.bat` and the optional tuning workbench)
+- *Java / JDK is **not** required to install or play* — `wtmouseaim.jar` and `tools\bridge\Main3DBridge.class` come prebuilt. (JDK 8+ is only needed if you modify the Java source and rebuild with `tools\build_mod.bat`.)
 
-## Folder Layout
-This repository is structured directly as your `<IL-2>\WTMouseAim\` folder:
-- `Launch Workbench.bat` — 60 FPS live telemetry, gain sliders, bulk-paste, and black-box optimizer UI
-- `MouseAim.ini` — sensitivity, FOV, camera distance/height, and keybinds
-- `planes\<PLANE_ID>.ini` — per-aircraft controller parameter files (auto-loaded & auto-created per plane)
-- `presets\` — saved UI preset slots
-- `tools\` — Java source (`src\wt\`), `build_mod.bat`, `patch_il2.py`, and Python workbench/optimizer scripts
+## Install (Normal ModAct & B.A.T.)
 
-## Build & Install
-
-1. Clone or copy this repository into `<IL-2 1946>\WTMouseAim\`.
-2. First-time setup (generates the `00_WTMouseAim` bridge from your local `XTD` / `STD` files):
-   ```powershell
-   $env:IL2_DIR = "C:\Program Files (x86)\Steam\steamapps\common\IL 2 Sturmovik 1946"
-   python tools\patch_il2.py
-   ```
-3. Build & hot-deploy `wtmouseaim.jar`:
-   ```powershell
-   tools\build_mod.bat
-   ```
-4. Recommended `conf.ini` (`[rts]`):
+1. Download or clone this repository into your IL-2 1946 root directory as **`WTMouseAim\`** (e.g. `...\IL 2 Sturmovik 1946\WTMouseAim\`).
+2. Double-click **`Install.bat`** inside `WTMouseAim\`.
+   - Automatically detects and patches **SAS ModAct** (`#SAS\00_WTMouseAim\`) and/or all installed **B.A.T.** modules (`#WAW3\!00_WTMouseAim\`, `#DOF3\!00_WTMouseAim\`, `#TGA3\!00_WTMouseAim\`, `#JTW3\!00_WTMouseAim\`) from your local game files.
+3. In your IL-2 root `conf.ini` under `[rts]`, set:
    ```ini
    mouseUse=1
-   DisableIME=1
    ```
+4. Launch IL-2 and fly!
 
 ## Controls
 
+All keyboard bindings are configurable in `MouseAim.ini`.
+
 | Input | Action |
 | :--- | :--- |
-| **Mouse** | Aim |
-| **Middle Mouse** | Toggle Mouse Aim ON / OFF |
-| **LMB** | Fire |
-| **Scroll Wheel** | Throttle |
-| **Z** | Zoom |
-| **C** | Free Look |
-| **Q / E** | Roll Left / Right |
-| **W / S** | Pitch Down / Up |
-| **A / D** | Rudder Left / Right |
+| **Mouse** | Steer aiming circle (works in **F2** external view & **F1** cockpit view) |
+| **Middle Mouse** or **M** | Toggle Mouse Aim ON / OFF |
+| **Left Mouse (LMB)** | Fire guns (disabled automatically in bomber gunner seats) |
+| **Scroll Wheel** | Throttle Up / Down |
+| **Z** | Zoom (hold, or toggle via `ZoomToggle=1` in `MouseAim.ini`) |
+| **C** | Free Look (hold to look around without moving the aiming circle) |
+| **Q / E** | Manual Roll Left / Right (instant full deflection) |
+| **W / S** | Manual Pitch Down / Up (smooth keyboard override) |
+| **A / D** | Manual Rudder Left / Right (smooth keyboard override) |
+
+## Configuration & Per-Aircraft Tuning
+- **`MouseAim.ini`** — mouse sensitivity, FOV, external camera distance/height, dynamic speed FOV, and keybindings.
+- **`planes\<PLANE_ID>.ini`** — per-aircraft flight-controller parameters, automatically loaded (or created from `planes\_default.ini`) whenever you spawn into an aircraft.
+- **`Launch Workbench.bat`** — opens the 60 FPS live telemetry & tuning workbench (`tools\live_graph.py`) with gain sliders, bulk-paste across aircraft variants, and an automated black-box optimizer (`tools\optimize_gains.py`).
+
+## Building from Source (Optional)
+If you edit any Java file in `tools\src\wt\`, run:
+```powershell
+tools\build_mod.bat
+```
+This compiles with `javac --release 8`, downgrades bytecode to Java 1.3.1 (`v45.3`), verifies against IL-2's `lib\rt.jar`, and updates `wtmouseaim.jar` (hot-reloading live if IL-2 is running).
 
 ## License
-MIT — see [LICENSE](LICENSE).
+Released into the public domain under **The Unlicense** — do whatever you want with it. See [LICENSE](LICENSE).
