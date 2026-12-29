@@ -5,7 +5,10 @@
 ## Manually tuning / Adding plane support
 if a plane doesnt feel right (it wobbles or stalls or overturns) it probably means that its tuning values are bad or that it has not yet been tuned.
 this is where the tuning workbench comes in. it can be opened using **`Launch Workbench.bat`**.
+
 ![autotuner preview](docs/autotuner.gif)
+
+tuning usually goes like:
 1. start a QMB with the aircraft you desire to tune
 2. set preset to slot 1 (bf109) (or whichever you want, but this is the one ive been using so far)
 3. on the auto-optimize bar, set full (22p) (this calibrates gains for all control surfaces), CMA-ES (this is the method of autocalibration, default is best)
@@ -15,6 +18,8 @@ this is where the tuning workbench comes in. it can be opened using **`Launch Wo
 7. once finished, you can exit the tuner (it autosaves live) OR you can copy the current plane`s tuning settings to other similar planes (usually planes from the same series ex bf109E1,E2,E3,etc)
 8. ???
 9. profit $$$
+
+(theres also a batch autotune feature, but ill leave you to figure that one out :))) )
 
 ## Requirements
 - **IL-2 Sturmovik 1946 (4.12.2m)** with **SAS ModAct 5.x** (`#SAS`) or **B.A.T. 4.x** (`#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
