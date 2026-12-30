@@ -35,10 +35,7 @@ tuning .ini's for each plane can be found in the /planes folder
 1. Download or clone this repository into your IL-2 1946 root directory as **`WTMouseAim\`** (e.g. `...\IL 2 Sturmovik 1946\WTMouseAim\`).
 2. Double-click **`Install.bat`** inside `WTMouseAim\`.
    - Automatically detects and patches **SAS ModAct** (`#SAS\00_WTMouseAim\`) and/or all installed **B.A.T.** modules (`#WAW3\!00_WTMouseAim\`, `#DOF3\!00_WTMouseAim\`, `#TGA3\!00_WTMouseAim\`, `#JTW3\!00_WTMouseAim\`) from your local game files.
-3. In your IL-2 root `conf.ini` under `[rts]`, set:
-   ```ini
-   mouseUse=1
-   ```
+3. **Mouse mode (`conf.ini` -> `[rts]`):** Both **`mouseUse=2`** (DirectInput, IL-2's default) and **`mouseUse=1`** (Windows mouse, convenient for frequent Alt-Tab in windowed mode) are **automatically detected and supported** — no `conf.ini` edit is required.
 4. Launch IL-2 and fly!
 
 ## Controls
