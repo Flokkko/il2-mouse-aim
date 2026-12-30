@@ -2,6 +2,27 @@
 
 ![3D Mouse Aim in-game preview](docs/preview.gif)
 
+## Manually tuning / Adding plane support
+if a plane doesnt feel right (it wobbles or stalls or overturns) it probably means that its tuning values are bad or that it has not yet been tuned.
+this is where the tuning workbench comes in. it can be opened using **`Launch Workbench.bat`**.
+
+![autotuner preview](docs/autotuner.gif)
+
+tuning usually goes like:
+1. start a QMB with the aircraft you desire to tune
+2. set preset to slot 1 (bf109) (or whichever you want, but this is the one ive been using so far)
+3. on the auto-optimize bar, set full (22p) (this calibrates gains for all control surfaces), CMA-ES (this is the method of autocalibration, default is best)
+4. set evals to any value >= 30 (this is how many times the auto optimizer is gonna play with the settings)
+5. set sim speed to whatever (i usually do 4096x, even tho it goes as fast as my pc can go)
+6. press start optimize, focus game window, and wait for it to go through all the evaluation steps (usually 1 evaluation/s at full speed)
+7. once finished, you can exit the tuner (it autosaves live) OR you can copy the current plane`s tuning settings to other similar planes (usually planes from the same series ex bf109E1,E2,E3,etc)
+8. ???
+9. profit $$$
+
+tuning .ini's for each plane can be found in the /planes folder
+
+(theres also a batch autotune feature, but ill leave that one for you to figure out :))) )
+
 ## Requirements
 - **IL-2 Sturmovik 1946 (4.12.2m)** with **SAS ModAct 5.x** (`#SAS`) or **B.A.T. 4.x** (`#WAW3`, `#DOF3`, `#TGA3`, `#JTW3`)
 - **Python 3** (for `Install.bat` and the optional tuning workbench)
@@ -48,6 +69,7 @@ If you edit any Java file in `tools\src\wt\`, run:
 tools\build_mod.bat
 ```
 This compiles with `javac --release 8`, downgrades bytecode to Java 1.3.1 (`v45.3`), verifies against IL-2's `lib\rt.jar`, and updates `wtmouseaim.jar` (hot-reloading live if IL-2 is running).
+
 
 ## License
 Released into the public domain under **The Unlicense** — do whatever you want with it. See [LICENSE](LICENSE).
