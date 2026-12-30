@@ -84,6 +84,9 @@ public class WTMouseAim {
     private int lastAbsZ = 0;
     private boolean mouseWinReflectDone = false;
     private Object mouseWinObj = null;
+    private Object mouseDXObj = null;
+    private Method mouseDXIsCreatedM = null;
+    private boolean useMouseWinMode = false;
     private java.lang.reflect.Field mouseWinOnlyAbsF = null;
     private Method mouseWinSetCursorM = null;
     private Object mouseAdapterObj = null;
@@ -129,6 +132,13 @@ public class WTMouseAim {
     private java.lang.reflect.Field overLoadField = null;
     private Method overLoadSetShowM = null;
     private boolean f2OverLoadShown = false;
+    private boolean padReflectDone = false;
+    private java.lang.reflect.Field guiPadField = null;
+    private Method guiPadIsActiveM = null;
+    private boolean deadReflectDone = false;
+    private Method worldIsPlayerDeadM = null;
+    private java.lang.reflect.Field fmAsField = null;
+    private Method asIsPilotDeadM = null;
     private boolean cockpitMouseLocked = false;
     private boolean prevFreeLookInCockpit = false;
     private boolean hookPilotLookedUp = false;
@@ -407,9 +417,63 @@ public class WTMouseAim {
         return null;
     }
 
+    private boolean isPadMapOpen() {
+        try {
+            if (!padReflectDone) {
+                padReflectDone = true;
+                Class guiCls = Class.forName("com.maddox.il2.gui.GUI");
+                guiPadField = guiCls.getField("pad");
+                Class padCls = Class.forName("com.maddox.il2.gui.GUIPad");
+                guiPadIsActiveM = padCls.getMethod("isActive", new Class[0]);
+            }
+            if (guiPadField != null && guiPadIsActiveM != null) {
+                Object padObj = guiPadField.get(null);
+                if (padObj != null) {
+                    Object res = guiPadIsActiveM.invoke(padObj, new Object[0]);
+                    if (res instanceof Boolean && ((Boolean) res).booleanValue()) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
+    private boolean isPlayerPilotDead(FlightModel fm) {
+        if (fm == null || fm.isReadyToDie()) return true;
+        try {
+            if (!deadReflectDone) {
+                deadReflectDone = true;
+                try {
+                    Class wCls = Class.forName("com.maddox.il2.ai.World");
+                    worldIsPlayerDeadM = wCls.getMethod("isPlayerDead", new Class[0]);
+                } catch (Throwable ignore) {}
+                try {
+                    Class fmCls = Class.forName("com.maddox.il2.fm.FlightModelMain");
+                    fmAsField = fmCls.getField("AS");
+                    Class asCls = Class.forName("com.maddox.il2.fm.AircraftState");
+                    asIsPilotDeadM = asCls.getMethod("isPilotDead", new Class[] { Integer.TYPE });
+                } catch (Throwable ignore) {}
+            }
+            if (worldIsPlayerDeadM != null) {
+                Object r = worldIsPlayerDeadM.invoke(null, new Object[0]);
+                if (r instanceof Boolean && ((Boolean) r).booleanValue()) return true;
+            }
+            if (fmAsField != null && asIsPilotDeadM != null) {
+                Object asObj = fmAsField.get(fm);
+                if (asObj != null) {
+                    Object r = asIsPilotDeadM.invoke(asObj, new Object[] { new Integer(0) });
+                    if (r instanceof Boolean && ((Boolean) r).booleanValue()) return true;
+                }
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
     private boolean isInActiveFlight() {
         try {
             if (Time.isPaused()) return false;
+            if (isPadMapOpen()) return false;
             Aircraft player = World.getPlayerAircraft();
             if (player == null || !Actor.isValid(player)) return false;
             FlightModel fm = World.getPlayerFM();
@@ -432,26 +496,26 @@ public class WTMouseAim {
             long nowMs = System.currentTimeMillis();
             if (dz != 0) {
                 lastWheelMs = nowMs;
-                // If MouseWin fired its bogus screen-coord msgMouseAbsMove right BEFORE this wheel event, roll it back!
-                if ((nowMs - lastAbsApplyMs) <= 35L) {
-                    lastAbsX = prevApplyAbsX;
-                    lastAbsY = prevApplyAbsY;
-                    aimAz = prevApplyAimAz;
-                    aimPitch = prevApplyAimPitch;
-                    freeAz = prevApplyFreeAz;
-                    freePitch = prevApplyFreePitch;
-                    updateAimDirVector();
-                    lastAbsApplyMs = 0L;
+                if (useMouseWinMode) {
+                    rollbackPreWheel(nowMs);
+                    if (cfg.scrollThrottle) queueScrollThrottle(dz);
+                    return;
                 }
                 if (cfg.scrollThrottle) queueScrollThrottle(dz);
-                return;
+                if (dx == 0 && dy == 0) return;
+                dz = 0;
             }
-            // Under mouseUse=1 (MouseWin), msgMouseAbsMove drives aiming cleanly; ignore msgMouseMove (dx, dy) completely.
-            if (winCursorLocked) {
+            // Under mouseUse=1 (MouseWin), msgMouseAbsMove drives aiming cleanly; ignore msgMouseMove (dx, dy).
+            // Under mouseUse=2 (DirectInput / MouseDX), useMouseWinMode is false -> msgMouseMove drives aiming directly!
+            if (useMouseWinMode && (winCursorLocked || hasLastAbs)) {
                 return;
             }
             processMouseDelta(dx, dy, dz);
         } else if ("msgMouseAbsMove".equals(name) && enabled && args.length >= 2) {
+            // Under mouseUse=2 (DirectInput / MouseDX), relative msgMouseMove drives aiming cleanly; ignore msgMouseAbsMove!
+            if (!useMouseWinMode) {
+                return;
+            }
             int x = ((Integer) args[0]).intValue();
             int y = ((Integer) args[1]).intValue();
             int z = (args.length >= 3 && args[2] instanceof Integer) ? ((Integer) args[2]).intValue() : lastAbsZ;
@@ -546,7 +610,8 @@ public class WTMouseAim {
             }
 
             // Wide free zone (~60% of window); recenter via Robot when cursor drifts >30% of window from center
-            if (winCursorLocked && cursorRobot != null && !pendingWarp) {
+            // Never warp cursor in bomber gunner seat (IL-2's native turret mouse uses cursor directly!)
+            if (winCursorLocked && !inGunnerSeat && cursorRobot != null && !pendingWarp) {
                 int limX = Math.max(240, (w * 3) / 10);
                 int limY = Math.max(180, (h * 3) / 10);
                 if (Math.abs(x - cw) > limX || Math.abs(y - ch) > limY) {
@@ -784,9 +849,10 @@ public class WTMouseAim {
             }
         }
 
-        // Under mouseUse=1 (MouseWin): hide & center-lock cursor during active flight, release cleanly in menus/Alt-Tab
-        // Parallel background workers never lock the cursor so they don't steal mouse control!
-        boolean wantWinLock = !isParallelWorker && enabled && isInActiveFlight() && isMainWindowFocused();
+        // Auto-detect mouseUse=1 (MouseWin) vs mouseUse=2 (DirectInput / MouseDX):
+        // Only engage MouseWin cursor hide/center-lock when MouseWin is actually the active driver (not MouseDX).
+        ensureMouseWinReflect();
+        boolean wantWinLock = useMouseWinMode && !isParallelWorker && !inGunnerSeat && enabled && isInActiveFlight() && isMainWindowFocused();
         if (wantWinLock != winCursorLocked) {
             setWinCursorLock(wantWinLock);
             winCursorLocked = wantWinLock;
@@ -848,12 +914,14 @@ public class WTMouseAim {
         boolean gunnerNow = inInternal && isInGunnerCockpit(main3d);
         int curIdx = inInternal ? getCockpitIndex(main3d) : -1;
 
-        // Enable native IL-2 first-person G-force blackout/redout overlay (Main3D.overLoad) in F2 camera too!
-        if (isOutsideNow) {
+        // Enable native IL-2 first-person G-force blackout/redout overlay (Main3D.overLoad) in F2 camera ONLY while pilot is alive!
+        // When the pilot dies, disable OverLoad so F2 camera never turns solid black.
+        boolean pilotAlive = (pfmDeadCheck != null && !isPlayerPilotDead(pfmDeadCheck));
+        if (isOutsideNow && pilotAlive) {
             setOverLoadShow(main3d, true);
             f2OverLoadShown = true;
         } else if (f2OverLoadShown) {
-            if (main3d.isViewOutside()) {
+            if (main3d.isViewOutside() || !pilotAlive) {
                 setOverLoadShow(main3d, false);
             }
             f2OverLoadShown = false;
@@ -1596,27 +1664,95 @@ public class WTMouseAim {
             mouseWinOnlyAbsF.setAccessible(true);
             mouseWinSetCursorM = winCls.getMethod("setCursor", new Class[] { Integer.TYPE });
 
+            Class dxCls = null;
+            try {
+                dxCls = Class.forName("com.maddox.rts.MouseDX");
+                mouseDXIsCreatedM = dxCls.getMethod("isCreated", new Class[0]);
+            } catch (Throwable ignore) {}
+
             Object[] roots = new Object[] { rtsCur, mouseAdapterObj };
-            for (int ri = 0; ri < roots.length && mouseWinObj == null; ri++) {
+            for (int ri = 0; ri < roots.length; ri++) {
                 Object r = roots[ri];
                 if (r == null) continue;
                 Class sc = r.getClass();
-                while (sc != null && mouseWinObj == null) {
+                while (sc != null) {
                     java.lang.reflect.Field[] dfs = sc.getDeclaredFields();
                     for (int fi = 0; fi < dfs.length; fi++) {
                         try {
                             dfs[fi].setAccessible(true);
                             Object val = dfs[fi].get(r);
-                            if (val != null && winCls.isInstance(val)) {
-                                mouseWinObj = val;
-                                break;
+                            if (val != null) {
+                                if (mouseWinObj == null && winCls.isInstance(val)) {
+                                    mouseWinObj = val;
+                                }
+                                if (mouseDXObj == null && dxCls != null && dxCls.isInstance(val)) {
+                                    mouseDXObj = val;
+                                }
                             }
                         } catch (Throwable ignore) {}
                     }
                     sc = sc.getSuperclass();
                 }
             }
+
+            boolean dxActive = false;
+            if (mouseDXObj != null && mouseDXIsCreatedM != null) {
+                try {
+                    Object res = mouseDXIsCreatedM.invoke(mouseDXObj, new Object[0]);
+                    dxActive = (res instanceof Boolean) && ((Boolean) res).booleanValue();
+                } catch (Throwable ignore) {}
+            }
+            int confMouseUse = readConfMouseUse();
+            if (confMouseUse == 2) {
+                useMouseWinMode = false;
+            } else if (confMouseUse == 1) {
+                useMouseWinMode = (mouseWinObj != null);
+            } else {
+                useMouseWinMode = (mouseWinObj != null) && !dxActive;
+            }
+            System.out.println(useMouseWinMode
+                ? "[WTMouseAim] Detected mouseUse=1 (MouseWin) - using abs-delta + center-lock."
+                : "[WTMouseAim] Detected mouseUse=2 (DirectInput / MouseDX) - using relative msgMouseMove.");
         } catch (Throwable ignore) {}
+    }
+
+    private static int readConfMouseUse() {
+        java.io.BufferedReader br = null;
+        try {
+            java.io.File f = new java.io.File("conf.ini");
+            if (!f.exists()) return -1;
+            br = new java.io.BufferedReader(new java.io.FileReader(f));
+            boolean inRts = false;
+            String line;
+            while ((line = br.readLine()) != null) {
+                String t = line.trim();
+                if (t.length() == 0 || t.startsWith(";") || t.startsWith("#")) continue;
+                if (t.startsWith("[")) {
+                    inRts = "[rts]".equalsIgnoreCase(t);
+                    continue;
+                }
+                if (inRts && t.toLowerCase().startsWith("mouseuse=")) {
+                    return Integer.parseInt(t.substring(9).trim());
+                }
+            }
+        } catch (Throwable ignore) {
+        } finally {
+            if (br != null) { try { br.close(); } catch (Throwable ignore) {} }
+        }
+        return -1;
+    }
+
+    private void rollbackPreWheel(long nowMs) {
+        if ((nowMs - lastAbsApplyMs) <= 45L) {
+            lastAbsX = prevApplyAbsX;
+            lastAbsY = prevApplyAbsY;
+            aimAz = prevApplyAimAz;
+            aimPitch = prevApplyAimPitch;
+            freeAz = prevApplyFreeAz;
+            freePitch = prevApplyFreePitch;
+            updateAimDirVector();
+            lastAbsApplyMs = 0L;
+        }
     }
 
     private boolean isMainWindowFocused() {

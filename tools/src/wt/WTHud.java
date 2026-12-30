@@ -67,16 +67,35 @@ public class WTHud {
         int matFlags = Mat.MODULATE | Mat.NOTEXTURE | Mat.BLEND;
 
         if (enabled && fm != null && fm.Loc != null && fm.Or != null) {
-            // 1. Project 3D Aim Direction from the rendered camera position at far distance (5000m)
-            //    This eliminates 30Hz physics fm.Loc vs 60-144Hz render-camera jitter completely!
-            Point3d camPt = (main3d.camera3D != null && main3d.camera3D.pos != null)
-                ? main3d.camera3D.pos.getAbsPoint()
-                : fm.Loc;
-            double farDist = 5000.0;
+            // 1. Get full-FPS interpolated aircraft fuselage pose (eliminates 30Hz physics jitter)
+            double conv = (double) cfg.convergenceDist;
+            if (conv < 50.0) conv = 300.0;
+            c0.set(1.0, 0.0, 0.0);
+            c1.set(0.0, 1.0, 0.0);
+            c2.set(0.0, 0.0, 1.0);
+            Aircraft player = World.getPlayerAircraft();
+            Point3d originPt;
+            if (player != null && player.pos != null) {
+                player.pos.getRender(renderPos, renderOr);
+                renderOr.transformInv(c0);
+                renderOr.transformInv(c1);
+                renderOr.transformInv(c2);
+                fwd.set(c0.x, c1.x, c2.x);
+                originPt = renderPos;
+            } else {
+                fm.Or.transformInv(c0);
+                fm.Or.transformInv(c1);
+                fm.Or.transformInv(c2);
+                fwd.set(c0.x, c1.x, c2.x);
+                originPt = fm.Loc;
+            }
+
+            // 2. Project BOTH the 3D Aim Circle and Aircraft Nose '+' from the fuselage at convergenceDist
+            //    so there is zero parallax between them AND both match true gun convergence!
             aimWorld.set(
-                camPt.x + aimDir.x * farDist,
-                camPt.y + aimDir.y * farDist,
-                camPt.z + aimDir.z * farDist
+                originPt.x + aimDir.x * conv,
+                originPt.y + aimDir.y * conv,
+                originPt.z + aimDir.z * conv
             );
             boolean aimVis = main3d.project2d(aimWorld, aimScr)
                 && aimScr.z > 0.0 && aimScr.z < 1.0
@@ -84,34 +103,11 @@ public class WTHud {
                 && aimScr.y >= 4.0 && aimScr.y <= (double) (vh - 4);
             lastAimVisible = aimVis;
 
-            // 2. Project Aircraft Nose / Boresight '+' using full-FPS interpolated render pose!
-            double conv = (double) cfg.convergenceDist;
-            c0.set(1.0, 0.0, 0.0);
-            c1.set(0.0, 1.0, 0.0);
-            c2.set(0.0, 0.0, 1.0);
-            Aircraft player = World.getPlayerAircraft();
-            if (player != null && player.pos != null) {
-                player.pos.getRender(renderPos, renderOr);
-                renderOr.transformInv(c0);
-                renderOr.transformInv(c1);
-                renderOr.transformInv(c2);
-                fwd.set(c0.x, c1.x, c2.x);
-                noseWorld.set(
-                    renderPos.x + fwd.x * conv,
-                    renderPos.y + fwd.y * conv,
-                    renderPos.z + fwd.z * conv
-                );
-            } else {
-                fm.Or.transformInv(c0);
-                fm.Or.transformInv(c1);
-                fm.Or.transformInv(c2);
-                fwd.set(c0.x, c1.x, c2.x);
-                noseWorld.set(
-                    fm.Loc.x + fwd.x * conv,
-                    fm.Loc.y + fwd.y * conv,
-                    fm.Loc.z + fwd.z * conv
-                );
-            }
+            noseWorld.set(
+                originPt.x + fwd.x * conv,
+                originPt.y + fwd.y * conv,
+                originPt.z + fwd.z * conv
+            );
             boolean noseVis = main3d.project2d(noseWorld, noseScr)
                 && noseScr.z > 0.0 && noseScr.z < 1.0
                 && noseScr.x >= 4.0 && noseScr.x <= (double) (vw - 4)

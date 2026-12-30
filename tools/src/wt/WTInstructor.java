@@ -700,7 +700,7 @@ public class WTInstructor {
         }
 
         // Settled auto-trim + AoA/AoS weathercock feedforward + rate damping
-        updateTrim(dt, auth, curUp, curRight, curErrDeg, 18.0, 20.0, 0.06, 0.07);
+        updateTrim(dt, auth, curUp, curRight, curErrDeg, 18.0, 20.0, 0.12, 0.10);
         double bankLevelW = smoothstep(0.65, 0.94, up.z);
         double fineYawW = smoothstep(16.0, 3.0, curErrDeg) * bankLevelW;
         double bankW = 1.0 - bankLevelW;
@@ -739,7 +739,7 @@ public class WTInstructor {
     private void updateTrim(
             double dt, double auth, double pErr, double yErr, double errDeg,
             double kiP, double kiY, double pRateGate, double yRateGate) {
-        if (auth > 0.5 && Math.abs(pErr) < 0.05 && Math.abs(filtPitchRate) < pRateGate) {
+        if (auth > 0.5 && Math.abs(pErr) < 0.10 && Math.abs(filtPitchRate) < pRateGate) {
             double w = smoothstep(pRateGate, 0.0, Math.abs(filtPitchRate));
             double kp = (pErr * elevTrim < 0.0) ? (kiP * 1.4) : kiP;
             elevTrim = clamp(elevTrim + pErr * dt * kp * w, -0.60, 0.60);
