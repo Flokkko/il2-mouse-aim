@@ -1,9 +1,12 @@
 import argparse
 import csv
 import glob
+import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import numpy as np
@@ -23,9 +26,15 @@ BEST_OPT_DIR = os.path.join(PRESETS_DIR, "best_opt")
 RUNTIME_DIR = os.path.join(MOD_DIR, "runtime")
 
 CURRENT_PLANE_PATH = os.path.join(RUNTIME_DIR, "current_plane.txt")
+FLYABLE_PLANES_PATH = os.path.join(RUNTIME_DIR, "flyable_planes.txt")
+LOAD_MISSION_PATH = os.path.join(RUNTIME_DIR, "load_mission.txt")
+LOAD_MISSION_STATUS_PATH = os.path.join(RUNTIME_DIR, "load_mission_status.txt")
+PROFILES_PATH = os.path.join(PRESETS_DIR, "profiles.json")
 GAINS_PATH = os.path.join(PLANES_DIR, "_default.ini")
 BEST_OPT_PATH = os.path.join(BEST_OPT_DIR, "_default.ini")
 TRIG_PATH = os.path.join(RUNTIME_DIR, "run_test.txt")
+FAST_TRIG_PATH = os.path.join(RUNTIME_DIR, "run_fast_sim.txt")
+FAST_SIM_MS_PATH = os.path.join(RUNTIME_DIR, "fast_sim_ms.txt")
 SCORE_PATH = os.path.join(RUNTIME_DIR, "score.txt")
 TRACE_PATH = os.path.join(RUNTIME_DIR, "trace.csv")
 DEBUG_PATH = os.path.join(RUNTIME_DIR, "debug.csv")
@@ -87,6 +96,7 @@ SCOPES = {
 
 METHODS = [
     "CMA-ES",
+    "TuRBO",
     "Nelder-Mead",
     "Powell",
     "(1+1)-ES",
@@ -256,7 +266,7 @@ def guess_plane_family_prefix(plane_id):
     return pid[:max(3, len(pid) - 2)]
 
 
-def bulk_write_plane_gains(params, target_plane_ids, best_params=None):
+def bulk_write_plane_gains(params, target_plane_ids, best_params=None, tuned_evals=None):
     """Atomically writes `params` to WTMouseAim/planes/<pid>.ini for every pid in target_plane_ids."""
     clean = clamp_full_params(params)
     clean_best = clamp_full_params(best_params) if best_params else None
@@ -265,11 +275,550 @@ def bulk_write_plane_gains(params, target_plane_ids, best_params=None):
         pid = sanitize_plane_id(raw_id)
         if not pid:
             continue
-        write_gains_ini(clean, plane_ini_path(pid))
+        write_gains_ini(clean, plane_ini_path(pid), tuned_evals=tuned_evals)
         if clean_best is not None:
-            write_gains_ini(clean_best, plane_best_path(pid))
+            write_gains_ini(clean_best, plane_best_path(pid), tuned_evals=tuned_evals)
         written.append(pid)
     return written
+
+
+def get_active_mod_folder():
+    """Reads il2fb.ini ModType=N to identify the currently active module (#SAS, #DOF3, #TGA3, #WAW3, #JTW3)."""
+    ini_path = os.path.join(GAME_DIR, "il2fb.ini")
+    if not os.path.isfile(ini_path):
+        return None
+    try:
+        mod_map = {}
+        cur_idx = None
+        mod_type = None
+        with open(ini_path, "r", encoding="latin-1", errors="ignore") as f:
+            for raw in f:
+                ln = raw.strip()
+                if not ln or ln.startswith(";"):
+                    continue
+                if ln.startswith("[Modtype_") and ln.endswith("]"):
+                    try:
+                        cur_idx = int(ln[9:-1])
+                    except ValueError:
+                        cur_idx = None
+                elif ln.startswith("["):
+                    cur_idx = None
+                elif "=" in ln:
+                    k, v = ln.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    if cur_idx is not None and k.lower() == "mods":
+                        mod_map[cur_idx] = v
+                    elif k.lower() == "modtype":
+                        try:
+                            mod_type = int(v)
+                        except ValueError:
+                            pass
+        res = mod_map.get(mod_type)
+        if res and res.lower() != "none":
+            return res
+    except Exception:
+        pass
+    return None
+
+
+def get_flyable_plane_ids():
+    """Returns set of flyable aircraft class IDs dumped by IL-2 (or None if not yet dumped)."""
+    if not os.path.isfile(FLYABLE_PLANES_PATH):
+        return None
+    out = set()
+    try:
+        with open(FLYABLE_PLANES_PATH, "r", encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                s = sanitize_plane_id(ln.strip())
+                if s and s != "_default":
+                    out.add(s)
+    except Exception:
+        return None
+    return out if out else None
+
+
+def load_preset_slot_params(slot_name="Slot 1 (Bf-109)"):
+    """Loads starting parameters from presets/profiles.json (defaulting to Slot 1)."""
+    base = {k: d for (k, d, _, _, _) in ALL_PARAMS}
+    if os.path.isfile(PROFILES_PATH):
+        try:
+            with open(PROFILES_PATH, "r", encoding="utf-8") as f:
+                profs = json.load(f)
+            if isinstance(profs, dict):
+                if slot_name in profs and isinstance(profs[slot_name], dict):
+                    return clamp_full_params(profs[slot_name])
+                # Fallback: match by prefix e.g. "Slot 1"
+                for k, v in profs.items():
+                    if k.lower().startswith(slot_name.lower()) and isinstance(v, dict):
+                        return clamp_full_params(v)
+        except Exception:
+            pass
+    return clamp_full_params(base)
+
+
+def aircraft_series_key(plane_id, title=""):
+    """
+    Groups aircraft variants that share the same designation/version series, while keeping
+    major versions separate (e.g. BF_109E1/E3/E4/E7 -> BF_109E, BF_109G2/G6/G10 -> BF_109G,
+    JU_87A1/A2 -> JU_87A, JU_87D1/D3/D5 -> JU_87D, SpitfireMkIXc/e -> SPITFIRE_MKIX).
+    """
+    pid = sanitize_plane_id(plane_id).upper()
+    t = (title or "").strip().upper()
+
+    # 1. British Mark-series in title (e.g. SpitfireMkIXc, HurricaneMkIIb, TempestMkV)
+    m = re.match(r"^([A-Z0-9_-]+?)MK[-_]?([IVX]+|\d+)", t)
+    if m:
+        base = re.sub(r"[^A-Z0-9]+", "_", m.group(1)).strip("_")
+        return f"{base}_MK{m.group(2)}"
+
+    # 2. Classic designation + number + version letter (e.g. BF_109E4 -> BF_109E, FW_190A8 -> FW_190A,
+    #    JU_87D3J -> JU_87D, HS_126A1 -> HS_126A, P_51D20NA -> P_51D, P_47D27 -> P_47D, F_4E -> F_4E)
+    m = re.match(r"^([A-Z]{1,4}_?\d{1,3})_?([A-Z])(?:\d.*|_.*)?$", pid)
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
+
+    # 3. Title-based fallback for designation + number + version letter (e.g. Bf-109G-6_Erla -> BF_109G, Ju-87D-5 -> JU_87D)
+    m = re.match(r"^([A-Z]{1,4})[-_ ]?(\d{1,3})[-_ ]?([A-Z])(?:\b|[-_/\d])", t)
+    if m:
+        return f"{m.group(1)}_{m.group(2)}{m.group(3)}"
+
+    # 4. Spitfire/Hurricane/Tempest class-ID numbers (e.g. SPITFIRE925LBSCW -> SPITFIRE9, SPITFIRE16ECLP25 -> SPITFIRE16)
+    m = re.match(r"^([A-Z]{4,})(\d{1,2})(?:[A-Z].*)?$", pid)
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
+
+    # 5. Model + number without series letter (e.g. A6M2N -> A6M2, A6M5C -> A6M5, F4U1D -> F4U1, I_16TYPE24 -> I_16)
+    m = re.match(r"^([A-Z]\d[A-Z]\d|[A-Z]{1,4}_?\d{1,3})(?:_.*|[A-Z].*)?$", pid)
+    if m:
+        return m.group(1)
+
+    return pid
+
+
+def build_autotune_queue(active_module_only=True, filter_text="", min_evals=30, include_existing=False):
+    """
+    Builds the automated tuning queue:
+      - Only flyable aircraft (from flyable_planes.txt if IL-2 has dumped it, else active module air.ini)
+      - Groups by designation/version series (aircraft_series_key)
+      - Unless include_existing=True, excludes any aircraft that already has a completed .ini (tunedEvals >= min_evals)
+      - Returns (tune_queue, sibling_fill_queue, stats)
+        * tune_queue: series to tune representative & copy to all members
+        * sibling_fill_queue: series where >=1 member ALREADY has a completed .ini & >=1 sibling is missing/incomplete
+    """
+    catalog = discover_all_game_planes()
+    saved = list_saved_plane_inis()
+    req_evals = max(1, int(min_evals))
+    completed = set() if include_existing else {pid for pid in saved if read_ini_evals(plane_ini_path(pid)) >= req_evals}
+    active_mod = get_active_mod_folder() if active_module_only else None
+    flyable = get_flyable_plane_ids()
+    # Ignore stale flyable_planes.txt if it was dumped from a different B.A.T. module (<25% overlap with active module)
+    if flyable is not None and active_mod:
+        mod_pids = [pid for pid, rec in catalog.items() if pid != "_default" and active_mod in rec["modules"]]
+        if mod_pids:
+            overlap = sum(1 for pid in mod_pids if pid in flyable)
+            if (overlap / float(len(mod_pids))) < 0.85:
+                flyable = None
+
+    q_raw = (filter_text or "").strip().lower()
+    or_groups = [[tok for tok in grp.split() if tok] for grp in q_raw.split("|")]
+
+    series_members = {}
+    for pid, rec in catalog.items():
+        if pid == "_default":
+            continue
+        if active_mod and rec["modules"] and active_mod not in rec["modules"]:
+            continue
+        if flyable is not None and pid not in flyable:
+            continue
+        if q_raw:
+            hay = f"{pid} {rec['title']} {' '.join(rec['modules'])}".lower()
+            if not any(all(tok in hay for tok in grp) for grp in or_groups if grp):
+                continue
+        skey = aircraft_series_key(pid, rec["title"])
+        series_members.setdefault(skey, []).append((pid, rec["title"], pid in completed))
+
+    tune_queue = []
+    sibling_fill_queue = []
+    for skey in sorted(series_members.keys()):
+        members = sorted(series_members[skey], key=lambda x: (len(x[0]), x[0]))
+        existing = [m for m in members if m[2]]
+        missing = [m for m in members if not m[2]]
+        if not missing:
+            continue
+        if existing:
+            sibling_fill_queue.append({
+                "series": skey,
+                "source": existing[0][0],
+                "targets": [m[0] for m in missing],
+                "title": existing[0][1],
+            })
+        else:
+            tune_queue.append({
+                "series": skey,
+                "rep": missing[0][0],
+                "targets": [m[0] for m in missing],
+                "title": missing[0][1],
+            })
+
+    stats = {
+        "active_mod": active_mod or "ALL",
+        "flyable_known": flyable is not None,
+        "flyable_count": len(flyable) if flyable is not None else 0,
+        "tune_series": len(tune_queue),
+        "tune_planes": sum(len(x["targets"]) for x in tune_queue),
+        "fill_series": len(sibling_fill_queue),
+        "fill_planes": sum(len(x["targets"]) for x in sibling_fill_queue),
+    }
+    return tune_queue, sibling_fill_queue, stats
+
+
+def write_autotune_mission(plane_id):
+    pid = sanitize_plane_id(plane_id)
+    mis_rel = "WTAutoTune/tune.mis"
+    mis_abs = os.path.join(GAME_DIR, "Missions", "WTAutoTune", "tune.mis")
+    os.makedirs(os.path.dirname(mis_abs), exist_ok=True)
+
+    mis_txt = (
+        "[MAIN]\r\n"
+        "  MAP Wake/load.ini\r\n"
+        "  TIME 12.0\r\n"
+        "  CloudType 0\r\n"
+        "  CloudHeight 3000.0\r\n"
+        "  player g0100\r\n"
+        "  army 2\r\n"
+        "  playerNum 0\r\n"
+        "[Wing]\r\n"
+        "  g0100\r\n"
+        "[g0100]\r\n"
+        "  Planes 1\r\n"
+        "  Skill 1\r\n"
+        f"  Class air.{pid}\r\n"
+        "  Fuel 100\r\n"
+        "  weapons default\r\n"
+        "[g0100_Way]\r\n"
+        "  NORMFLY 15000.0 15000.0 2200.0 340.0 &0\r\n"
+        "  NORMFLY 35000.0 15000.0 2200.0 340.0 &0\r\n"
+        "[NStationary]\r\n"
+        "[Buildings]\r\n"
+        "[Bridge]\r\n"
+        "[House]\r\n"
+    )
+    with open(mis_abs, "w", encoding="ascii", newline="") as f:
+        f.write(mis_txt)
+    return pid, mis_rel
+
+
+def is_il2_running():
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", "IMAGENAME eq il2fb.exe", "/NH"],
+            creationflags=0x08000000,
+            stderr=subprocess.DEVNULL,
+        ).decode("ascii", errors="ignore")
+        return "il2fb.exe" in out.lower()
+    except Exception:
+        return True
+
+
+def restart_il2_and_spawn(plane_id, timeout_sec=110.0, stop_event=None, on_status=None):
+    """
+    Cleanly restarts il2fb.exe to flush 32-bit native memory, injects a temporary startup
+    command in `rcu` so IL-2 boots straight into `WTAutoTune/tune.mis` for `plane_id`,
+    waits for spawn, and always restores the original `rcu`.
+    """
+    pid, mis_rel = write_autotune_mission(plane_id)
+    il2_exe = os.path.join(GAME_DIR, "il2fb.exe")
+    if not os.path.isfile(il2_exe):
+        return False, f"il2fb.exe not found at {il2_exe}"
+
+    if on_status:
+        on_status(f"Restarting IL-2 (clearing 32-bit RAM) & auto-loading {pid}...")
+
+    # 1. Terminate existing il2fb.exe and wait for full exit
+    try:
+        subprocess.run(
+            ["taskkill", "/IM", "il2fb.exe", "/F"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+    t_kill = time.time()
+    while is_il2_running() and (time.time() - t_kill) < 8.0:
+        if stop_event is not None and stop_event.is_set():
+            return False, "stopped"
+        time.sleep(0.3)
+    time.sleep(1.0)
+
+    # Clear stale trigger/status files
+    for p in (LOAD_MISSION_PATH, LOAD_MISSION_STATUS_PATH, TRIG_PATH, TIMESPEED_PATH):
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    # 2. Temporarily set Intro=1 and pre-stage load_mission.txt so WTMouseAim switches straight into tune.mis on frame 1!
+    conf_path = os.path.join(GAME_DIR, "conf.ini")
+    def _set_intro(en):
+        if not os.path.isfile(conf_path):
+            return
+        try:
+            txt = open(conf_path, "r", encoding="latin-1", errors="ignore").read()
+            t, o = ("Intro=1", "Intro=0") if en else ("Intro=0", "Intro=1")
+            if o in txt:
+                with open(conf_path, "w", encoding="latin-1", newline="") as f:
+                    f.write(txt.replace(o, t, 1))
+        except Exception:
+            pass
+
+    launch_ts = time.time()
+    try:
+        atomic_write_text(LOAD_MISSION_PATH, mis_rel + "\n")
+        _set_intro(True)
+        subprocess.Popen([il2_exe], cwd=GAME_DIR)
+
+        # 3. Wait for IL-2 to boot and spawn `pid` (current_plane.txt updated after launch_ts)
+        while (time.time() - launch_ts) < timeout_sec:
+            if stop_event is not None and stop_event.is_set():
+                return False, "stopped"
+            if os.path.isfile(CURRENT_PLANE_PATH):
+                try:
+                    mt = os.path.getmtime(CURRENT_PLANE_PATH)
+                    if mt >= launch_ts and get_current_plane_id() == pid:
+                        time.sleep(0.8)
+                        return True, "OK"
+                except OSError:
+                    pass
+            time.sleep(0.4)
+        return False, f"timeout waiting for restarted IL-2 to spawn {pid}"
+    finally:
+        _set_intro(False)
+
+
+def spawn_aircraft_mission(plane_id, time_speed=1024, timeout_sec=28.0, stop_event=None):
+    """
+    Generates a clean 1-plane mid-air mission on Wake/load.ini for `plane_id`,
+    requests IL-2 to load it via WTMouseAim/runtime/load_mission.txt, and waits for spawn.
+    """
+    pid, mis_rel = write_autotune_mission(plane_id)
+
+    # Clear previous status
+    if os.path.exists(LOAD_MISSION_STATUS_PATH):
+        try:
+            os.remove(LOAD_MISSION_STATUS_PATH)
+        except OSError:
+            pass
+
+    atomic_write_text(LOAD_MISSION_PATH, mis_rel + "\n")
+
+    t0 = time.time()
+    saw_ok = False
+    while time.time() - t0 < timeout_sec:
+        if stop_event is not None and stop_event.is_set():
+            return False, "stopped"
+        if not saw_ok and os.path.isfile(LOAD_MISSION_STATUS_PATH):
+            try:
+                with open(LOAD_MISSION_STATUS_PATH, "r", encoding="ascii", errors="ignore") as f:
+                    st = f.readline().strip()
+                if st.startswith("ERR"):
+                    return False, st
+                if st.startswith("OK"):
+                    saw_ok = True
+            except OSError:
+                pass
+        if saw_ok and get_current_plane_id() == pid:
+            # Stay at 1x during spawn so the aircraft never flies off-map before Eval 1 starts!
+            time.sleep(0.4)
+            return True, "OK"
+        time.sleep(0.15)
+
+    return False, f"timeout waiting for {pid} to spawn (saw_ok={saw_ok}, current={get_current_plane_id()})"
+
+
+class BatchAutoTuner:
+    """
+    Fully automated multi-aircraft tuning pipeline:
+      1. Optionally fills missing siblings in already-tuned series from their existing sibling .ini.
+      2. For each untuned designation/version series, spawns its representative aircraft in IL-2,
+         runs `evals_per_series` (default 30) CMA-ES evaluations starting from `start_slot` (default Slot 1),
+         saves the tuned .ini, and copies it to all sibling variants in that series.
+    """
+    def __init__(
+        self,
+        tune_queue,
+        sibling_fill_queue=None,
+        fill_existing_siblings=True,
+        start_slot="Slot 1 (Bf-109)",
+        scope_name="Full (22p)",
+        method="CMA-ES",
+        evals_per_series=30,
+        sim_speed=1024,
+        restart_every=70,
+        fast_sim=True,
+        stop_event=None,
+        on_status=None,
+        on_eval_start=None,
+        on_eval_done=None,
+        on_series_done=None,
+    ):
+        self.tune_queue = list(tune_queue)
+        self.sibling_fill_queue = list(sibling_fill_queue or [])
+        self.fill_existing_siblings = fill_existing_siblings
+        self.start_slot = start_slot
+        self.base_params = load_preset_slot_params(start_slot)
+        self.scope_name = scope_name
+        self.method = method
+        self.evals_per_series = max(4, int(evals_per_series))
+        self.sim_speed = sim_speed
+        self.restart_every = max(0, int(restart_every))
+        self.fast_sim = bool(fast_sim)
+        self.stop_event = stop_event or threading.Event()
+        self.on_status = on_status
+        self.on_eval_start = on_eval_start
+        self.on_eval_done = on_eval_done
+        self.on_series_done = on_series_done
+
+    def _emit(self, msg):
+        if self.on_status:
+            self.on_status(msg)
+        else:
+            print(msg, flush=True)
+
+    def run(self):
+        filled_count = 0
+        if self.fill_existing_siblings and self.sibling_fill_queue:
+            for item in self.sibling_fill_queue:
+                if self.stop_event.is_set():
+                    break
+                src_pid = item["source"]
+                src_p = read_gains_ini(plane_ini_path(src_pid))
+                bp_path = plane_best_path(src_pid)
+                src_bp = read_gains_ini(bp_path) if os.path.isfile(bp_path) else None
+                written = bulk_write_plane_gains(src_p, item["targets"], best_params=src_bp)
+                filled_count += len(written)
+            if filled_count > 0:
+                self._emit(f"Auto-filled {filled_count} missing sibling .ini file(s) from already-tuned series.")
+
+        tuned_series = 0
+        tuned_planes = 0
+        planes_since_restart = 0
+        skipped = []
+        total = len(self.tune_queue)
+
+        for idx, item in enumerate(self.tune_queue, start=1):
+            if self.stop_event.is_set():
+                break
+            skey = item["series"]
+            rep = item["rep"]
+            targets = item["targets"]
+            self._emit(f"[{idx}/{total}] Spawning {rep} (series {skey}, {len(targets)} plane(s))...")
+
+            # Pre-seed rep's .ini with starting preset (Slot 1) and tunedEvals=0 so interrupted runs re-queue cleanly
+            write_gains_ini(self.base_params, plane_ini_path(rep), tuned_evals=0)
+
+            need_restart = (
+                (self.restart_every > 0 and planes_since_restart >= self.restart_every)
+                or (not is_il2_running())
+            )
+            if need_restart:
+                ok, reason = restart_il2_and_spawn(
+                    rep, stop_event=self.stop_event, on_status=self._emit
+                )
+                if ok:
+                    planes_since_restart = 0
+            else:
+                ok, reason = spawn_aircraft_mission(rep, time_speed=self.sim_speed, stop_event=self.stop_event)
+                # If IL-2 died mid-spawn, auto-restart once and retry this plane cleanly!
+                if not ok and reason != "stopped" and not is_il2_running():
+                    ok, reason = restart_il2_and_spawn(
+                        rep, stop_event=self.stop_event, on_status=self._emit
+                    )
+                    if ok:
+                        planes_since_restart = 0
+
+            if not ok:
+                if reason == "stopped":
+                    break
+                self._emit(f"[{idx}/{total}] SKIP {skey} ({rep}): {reason}")
+                # Remove the pre-seeded un-tuned .ini so it isn't mistaken for a tuned plane
+                try:
+                    os.remove(plane_ini_path(rep))
+                except OSError:
+                    pass
+                skipped.append((skey, rep, reason))
+                continue
+
+            planes_since_restart += 1
+
+            self._emit(f"[{idx}/{total}] Tuning {rep} ({skey}) — {self.evals_per_series} evals from {self.start_slot}...")
+            speed_applied = [False]
+
+            def _wrapped_eval_start(ev_i, ev_tot, params):
+                if (not self.fast_sim) and (not speed_applied[0]) and self.sim_speed and self.sim_speed > 1:
+                    speed_applied[0] = True
+                    # Trigger high speed right as Eval 1 starts (after plane is safely alive at 1x)
+                    def _bump():
+                        time.sleep(0.15)
+                        atomic_write_text(TIMESPEED_PATH, f"{int(self.sim_speed)}\n")
+                    threading.Thread(target=_bump, daemon=True).start()
+                if self.on_eval_start:
+                    self.on_eval_start(ev_i, ev_tot, params)
+
+            def _respawn_dead(pid):
+                self._emit(f"[{idx}/{total}] {pid} crashed during eval — respawning fresh aircraft...")
+                speed_applied[0] = False
+                spawn_aircraft_mission(pid, time_speed=1, stop_event=self.stop_event)
+
+            opt = BlackBoxOptimizer(
+                base_params=self.base_params,
+                plane_id=rep,
+                scope_name=self.scope_name,
+                method=self.method,
+                max_evals=self.evals_per_series,
+                timeout_sec=25.0,
+                initial_delay_sec=0.0,
+                stop_event=self.stop_event,
+                on_eval_start=_wrapped_eval_start,
+                on_eval_done=self.on_eval_done,
+                on_crash_respawn=_respawn_dead,
+                fast_sim=self.fast_sim,
+            )
+            best_p, best_c, best_bd = opt.run()
+
+            # Drop speed back to 1x immediately after Eval 30 finishes when running live time-compression
+            if not self.fast_sim:
+                try:
+                    atomic_write_text(TIMESPEED_PATH, "1\n")
+                    time.sleep(0.25)
+                except Exception:
+                    pass
+
+            if self.stop_event.is_set() and opt.eval_count < 3:
+                try:
+                    os.remove(plane_ini_path(rep))
+                except OSError:
+                    pass
+                break
+
+            # Copy tuned parameters & best backup to ALL untuned variants in this designation/version series!
+            written = bulk_write_plane_gains(best_p, targets, best_params=best_p, tuned_evals=opt.eval_count)
+            tuned_series += 1
+            tuned_planes += len(written)
+            self._emit(
+                f"[{idx}/{total}] DONE {skey} ({rep}) | Best={best_c:.2f} -> saved {len(written)} plane(s): {', '.join(written[:6])}"
+                + (f" (+{len(written)-6} more)" if len(written) > 6 else "")
+            )
+            if self.on_series_done:
+                self.on_series_done(idx, total, skey, rep, written, best_c, best_bd)
+
+        return {
+            "tuned_series": tuned_series,
+            "tuned_planes": tuned_planes,
+            "filled_siblings": filled_count,
+            "skipped": skipped,
+        }
 
 
 def clamp_full_params(params):
@@ -313,9 +862,28 @@ def atomic_write_text(path, text):
     os.replace(tmp, path)
 
 
-def write_gains_ini(params, path=None):
+def read_ini_evals(path=None, default_existing=30):
+    """Reads tunedEvals=<N> from a plane .ini (0 if missing, default_existing=30 if legacy file without key)."""
     if path is None:
         path = plane_ini_path()
+    if not os.path.exists(path):
+        return 0
+    try:
+        with open(path, "r", encoding="ascii", errors="ignore") as f:
+            for ln in f:
+                s = ln.strip()
+                if s.startswith("tunedEvals="):
+                    return max(0, int(s.split("=", 1)[1].strip()))
+    except Exception:
+        pass
+    return int(default_existing)
+
+
+def write_gains_ini(params, path=None, tuned_evals=None):
+    if path is None:
+        path = plane_ini_path()
+    if tuned_evals is None and os.path.exists(path):
+        tuned_evals = read_ini_evals(path, default_existing=30)
     clean = clamp_full_params(params)
     lines = ["method=11"]
     for k, _, _, _, is_int in ALL_PARAMS:
@@ -323,6 +891,8 @@ def write_gains_ini(params, path=None):
             lines.append(f"{k}={int(round(clean[k]))}")
         else:
             lines.append(f"{k}={clean[k]:.4f}")
+    if tuned_evals is not None:
+        lines.append(f"tunedEvals={max(0, int(tuned_evals))}")
     atomic_write_text(path, "\n".join(lines) + "\n")
     return clean
 
@@ -351,9 +921,29 @@ def parse_score_file(score_path, expected_run_id=None):
 
     stages = {}
     avg = None
+    fast_cost = None
+    fast_bd = None
     unreached = 0
     for ln in lines[1:-1]:
         parts = ln.split(",")
+        if parts[0] == "FAST_COST" and len(parts) >= 11:
+            try:
+                fast_cost = float(parts[1])
+                fast_bd = {
+                    "total": round(fast_cost, 3),
+                    "track": round(float(parts[2]), 2),
+                    "over": round(float(parts[3]), 2),
+                    "wobble": round(float(parts[4]), 2),
+                    "pump": round(float(parts[5]), 2),
+                    "bank": round(float(parts[6]), 2),
+                    "stall": round(float(parts[7]), 2),
+                    "t05": round(float(parts[8]), 2),
+                    "final_err": round(float(parts[9]), 2),
+                    "unreached": int(round(float(parts[10]))),
+                }
+            except ValueError:
+                pass
+            continue
         if len(parts) < 7:
             continue
         name = parts[0]
@@ -374,7 +964,7 @@ def parse_score_file(score_path, expected_run_id=None):
                 unreached += 1
     if avg is None:
         return None
-    return {"run_id": run_id, "avg": avg, "stages": stages, "unreached": unreached}
+    return {"run_id": run_id, "avg": avg, "stages": stages, "unreached": unreached, "fast_cost": fast_cost, "fast_bd": fast_bd}
 
 
 def evaluate_trace_cost(trace_path=TRACE_PATH, score_path=SCORE_PATH, expected_run_id=None, scope_name="Core All-Axis (15p)"):
@@ -437,7 +1027,7 @@ def evaluate_trace_cost(trace_path=TRACE_PATH, score_path=SCORE_PATH, expected_r
     except Exception as e:
         return 9999.0, {"error": f"trace_parse:{e}"}
 
-    if total_rows < 200 or min_alt < 400.0 or min_ias < 140.0:
+    if total_rows < 200 or min_alt < 400.0 or min_ias < 95.0:
         return 9999.0, {"error": f"crashed_or_short(rows={total_rows},alt={min_alt:.0f},ias={min_ias:.0f})"}
 
     # Scope-aware stage & axis weights so scoped optimization focuses cleanly on target axes
@@ -628,6 +1218,9 @@ class BlackBoxOptimizer:
         on_eval_start=None,
         on_eval_done=None,
         on_log=None,
+        on_crash_respawn=None,
+        fast_sim=False,
+        runtime_dir=None,
     ):
         self.base_params = clamp_full_params(base_params)
         self.plane_id = sanitize_plane_id(plane_id or get_current_plane_id())
@@ -643,6 +1236,15 @@ class BlackBoxOptimizer:
         self.on_eval_start = on_eval_start
         self.on_eval_done = on_eval_done
         self.on_log = on_log
+        self.on_crash_respawn = on_crash_respawn
+        self.fast_sim = bool(fast_sim)
+        rdir = runtime_dir or RUNTIME_DIR
+        self.trig_path = os.path.join(rdir, "run_test.txt")
+        self.fast_trig_path = os.path.join(rdir, "run_fast_sim.txt")
+        self.fast_batch_trig_path = os.path.join(rdir, "run_fast_sim_batch.txt")
+        self.fast_batch_score_path = os.path.join(rdir, "batch_scores.txt")
+        self.score_path = os.path.join(rdir, "score.txt")
+        self.trace_path = os.path.join(rdir, "trace.csv")
 
         self.eval_count = 0
         self.best_cost = float("inf")
@@ -719,25 +1321,40 @@ class BlackBoxOptimizer:
         if self.on_eval_start:
             self.on_eval_start(idx, self.max_evals, params)
 
-        # Write candidate gains to active plane's .ini file, then trigger IL-2 WTAutoTest atomically
-        write_gains_ini(params, self.gains_path)
+        # Write candidate gains to active plane's .ini file with in-progress eval count (idx-1), then trigger IL-2
+        write_gains_ini(params, self.gains_path, tuned_evals=idx - 1)
         run_id = f"opt_{int(time.time() * 1000)}_{idx}"
-        atomic_write_text(TRIG_PATH, run_id + "\n")
+        if self.fast_sim:
+            smode = 1 if self.scope_name == "Yaw Only (6p)" else (2 if self.scope_name == "Pitch & Stall (7p)" else (3 if self.scope_name == "Roll & Turns (6p)" else 0))
+            atomic_write_text(self.fast_trig_path, f"{run_id}|{smode}|0\n")
+        else:
+            atomic_write_text(self.trig_path, run_id + "\n")
 
-        # Wait for WTAutoTest.finish() to emit RUN_ID,<run_id> in WTMouseAim_score.txt
+        # Wait for WTAutoTest / WTFastSim to emit RUN_ID,<run_id> in score.txt
         t0 = time.time()
         cost = 9999.0
         bd = {"error": "timeout"}
         while time.time() - t0 < self.timeout_sec:
             if self.stop_event.is_set():
                 raise OptimizationStopped()
-            sc = parse_score_file(SCORE_PATH, expected_run_id=run_id)
+            sc = parse_score_file(self.score_path, expected_run_id=run_id)
             if sc is not None:
+                if sc["avg"]["final_err"] >= 98.0 and len(sc["stages"]) == 0:
+                    cost = 9999.0
+                    bd = {"error": "aircraft_dead"}
+                    break
+                if self.fast_sim and sc.get("fast_cost") is not None:
+                    cost = sc["fast_cost"]
+                    bd = sc["fast_bd"]
+                    break
                 # Tiny settle so trace CSV handle is completely released on Windows
-                time.sleep(0.08)
-                cost, bd = evaluate_trace_cost(TRACE_PATH, SCORE_PATH, expected_run_id=run_id, scope_name=self.scope_name)
+                time.sleep(0.03 if self.fast_sim else 0.08)
+                cost, bd = evaluate_trace_cost(self.trace_path, self.score_path, expected_run_id=run_id, scope_name=self.scope_name)
                 break
-            time.sleep(0.15)
+            time.sleep(0.01 if self.fast_sim else 0.15)
+
+        if cost >= 9000.0 and self.on_crash_respawn is not None and not self.stop_event.is_set():
+            self.on_crash_respawn(self.plane_id)
 
         if self.baseline_cost is None:
             self.baseline_cost = cost
@@ -747,7 +1364,7 @@ class BlackBoxOptimizer:
             self.best_cost = cost
             self.best_params = dict(params)
             self.best_breakdown = dict(bd)
-            write_gains_ini(self.best_params, self.best_opt_path)
+            write_gains_ini(self.best_params, self.best_opt_path, tuned_evals=idx)
 
         self.history.append((idx, cost, bd, params, is_best))
         self._append_history(idx, cost, bd, params, is_best)
@@ -762,6 +1379,103 @@ class BlackBoxOptimizer:
                 f"pmp={bd.get('pump',0):.1f} bnk={bd.get('bank',0):.1f} stl={bd.get('stall',0):.1f}{tag}"
             )
         return cost
+
+    def evaluate_batch_u(self, cand_u_list):
+        """Evaluates an entire CMA-ES generation in a single Java WTFastSim batch call (zero per-eval IPC/render wait)."""
+        if not cand_u_list:
+            return []
+        if self.stop_event.is_set():
+            raise OptimizationStopped()
+
+        smode = 1 if self.scope_name == "Yaw Only (6p)" else (2 if self.scope_name == "Pitch & Stall (7p)" else (3 if self.scope_name == "Roll & Turns (6p)" else 0))
+        batch_id = f"bat_{int(time.time() * 1000)}_{self.eval_count + 1}"
+        cand_params = []
+        lines = [f"{batch_id}|{smode}"]
+        for ci, u in enumerate(cand_u_list):
+            p = self._vec_to_params(u)
+            cand_params.append(p)
+            kv = []
+            for k, _, _, _, is_int in ALL_PARAMS:
+                kv.append(f"{k}={int(round(p[k]))}" if is_int else f"{k}={p[k]:.4f}")
+            lines.append(f"{ci}|" + ",".join(kv))
+
+        if self.on_eval_start:
+            self.on_eval_start(self.eval_count + 1, self.max_evals, cand_params[0])
+
+        atomic_write_text(self.fast_batch_trig_path, "\n".join(lines) + "\n")
+
+        t0 = time.time()
+        batch_timeout = max(self.timeout_sec, 6.0 * len(cand_u_list))
+        parsed = None
+        while (time.time() - t0) < batch_timeout:
+            if self.stop_event.is_set():
+                raise OptimizationStopped()
+            if os.path.exists(self.fast_batch_score_path):
+                try:
+                    with open(self.fast_batch_score_path, "r", encoding="ascii") as f:
+                        flines = [ln.strip() for ln in f if ln.strip()]
+                    if flines and flines[-1] == f"BATCH_ID,{batch_id}":
+                        parsed = {}
+                        for ln in flines[:-1]:
+                            if ln.startswith("CAND,"):
+                                parts = ln.split(",")
+                                if len(parts) >= 12:
+                                    cid = int(parts[1])
+                                    tot = float(parts[2])
+                                    bd = {
+                                        "total": round(tot, 3),
+                                        "track": round(float(parts[3]), 2),
+                                        "over": round(float(parts[4]), 2),
+                                        "wobble": round(float(parts[5]), 2),
+                                        "pump": round(float(parts[6]), 2),
+                                        "bank": round(float(parts[7]), 2),
+                                        "stall": round(float(parts[8]), 2),
+                                        "t05": round(float(parts[9]), 2),
+                                        "final_err": round(float(parts[10]), 2),
+                                        "unreached": int(float(parts[11])),
+                                    }
+                                    parsed[cid] = (tot, bd)
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.005)
+
+        costs = []
+        any_new_best = False
+        for ci, params in enumerate(cand_params):
+            self.eval_count += 1
+            idx = self.eval_count
+            if parsed is not None and ci in parsed:
+                cost, bd = parsed[ci]
+            else:
+                cost, bd = 9999.0, {"error": "batch_timeout"}
+
+            if self.baseline_cost is None:
+                self.baseline_cost = cost
+            is_best = (cost < self.best_cost)
+            if is_best:
+                self.best_cost = cost
+                self.best_params = dict(params)
+                self.best_breakdown = dict(bd)
+                any_new_best = True
+
+            self.history.append((idx, cost, bd, params, is_best))
+            self._append_history(idx, cost, bd, params, is_best)
+            costs.append(cost)
+
+            if self.on_eval_done:
+                self.on_eval_done(idx, self.max_evals, cost, self.best_cost, self.baseline_cost, bd, self.best_breakdown, params, is_best)
+            else:
+                tag = " ★ NEW BEST" if is_best else ""
+                self._log(
+                    f"[{self.plane_id}] Eval {idx:2d}/{self.max_evals} | cost={cost:6.2f} (best={self.best_cost:6.2f}) | "
+                    f"trk={bd.get('track',0):.1f} ov={bd.get('over',0):.1f} wob={bd.get('wobble',0):.1f} "
+                    f"pmp={bd.get('pump',0):.1f} bnk={bd.get('bank',0):.1f} stl={bd.get('stall',0):.1f}{tag}"
+                )
+
+        if any_new_best:
+            write_gains_ini(self.best_params, self.best_opt_path, tuned_evals=self.eval_count)
+        return costs
 
     def _run_cma_es(self, x0):
         """Pure-NumPy Covariance Matrix Adaptation Evolution Strategy in [0, 1]^d."""
@@ -797,16 +1511,21 @@ class BlackBoxOptimizer:
             cand_x = []
             cand_z = []
             cand_f = []
-            for _ in range(lam):
-                if self.eval_count >= self.max_evals or self.stop_event.is_set():
-                    break
+            k_gen = min(lam, self.max_evals - self.eval_count)
+            for _ in range(k_gen):
                 z = np.random.randn(n)
                 y = B @ (D * z)
                 x = np.clip(mean + sigma * y, 0.0, 1.0)
-                fval = self.evaluate_u(x)
                 cand_x.append(x)
                 cand_z.append(z)
-                cand_f.append(fval)
+
+            if self.fast_sim and len(cand_x) > 1:
+                cand_f = self.evaluate_batch_u(cand_x)
+            else:
+                for x in cand_x:
+                    if self.eval_count >= self.max_evals or self.stop_event.is_set():
+                        break
+                    cand_f.append(self.evaluate_u(x))
 
             if len(cand_f) < mu:
                 break
@@ -838,6 +1557,160 @@ class BlackBoxOptimizer:
             # Step-size adaptation (CSA)
             sigma *= math.exp((cs / damps) * (ps_norm / chiN - 1.0))
             sigma = float(np.clip(sigma, 0.02, 0.35))
+
+    def _run_turbo(self, x0):
+        """
+        Pure-NumPy TuRBO-1 (Trust-Region Bayesian Optimization with Matérn-5/2 GP + Batched Thompson Sampling).
+        Much more sample-efficient than CMA-ES on 20-60 eval budgets in 22D, and natively supports batched WTFastSim!
+        """
+        n = len(x0)
+        x0 = np.clip(np.array(x0, dtype=float), 0.0, 1.0)
+        q_batch = 6 if self.fast_sim else 1
+        L = 0.30
+        L_min, L_max = 0.03, 0.80
+        succ_tol, fail_tol = 2, 3
+        succ_count, fail_count = 0, 0
+        prob_perturb = min(1.0, 14.0 / max(1, n))
+
+        X_obs = []
+        Y_obs = []
+
+        # 1. Always evaluate baseline x0 first
+        f0 = self.evaluate_u(x0)
+        X_obs.append(x0.copy())
+        Y_obs.append(float(f0))
+
+        # 2. Initial local Latin-Hypercube-like design around x0 inside initial trust region
+        n_init = min(max(4, q_batch), self.max_evals - self.eval_count)
+        if n_init > 0 and not self.stop_event.is_set():
+            lb = np.clip(x0 - 0.5 * L, 0.0, 1.0)
+            ub = np.clip(x0 + 0.5 * L, 0.0, 1.0)
+            # Stratified random draws per dimension
+            init_cands = []
+            perms = [np.random.permutation(n_init) for _ in range(n)]
+            for i in range(n_init):
+                u = np.array([(perms[d][i] + np.random.rand()) / float(n_init) for d in range(n)], dtype=float)
+                init_cands.append(np.clip(lb + u * (ub - lb), 0.0, 1.0))
+            if self.fast_sim and len(init_cands) > 1:
+                init_f = self.evaluate_batch_u(init_cands)
+            else:
+                init_f = [self.evaluate_u(c) for c in init_cands]
+            for c, fv in zip(init_cands, init_f):
+                X_obs.append(c.copy())
+                Y_obs.append(float(fv))
+
+        def _matern52(A, B, lengthscale):
+            diff = (A[:, None, :] - B[None, :, :]) / max(1e-6, lengthscale)
+            r = np.sqrt(np.maximum(np.sum(diff * diff, axis=2), 1e-18))
+            s5 = math.sqrt(5.0) * r
+            return (1.0 + s5 + (5.0 / 3.0) * r * r) * np.exp(-s5)
+
+        # 3. Main TuRBO loop: fit GP surrogate -> batched Thompson Sampling inside trust region
+        while self.eval_count < self.max_evals and not self.stop_event.is_set():
+            X_arr = np.array(X_obs, dtype=float)
+            Y_arr = np.array(Y_obs, dtype=float)
+            best_idx = int(np.argmin(Y_arr))
+            x_center = X_arr[best_idx].copy()
+            prev_best = float(Y_arr[best_idx])
+
+            # Winsorize crash penalties (9999.0) so they inform the GP as "bad" without distorting scale
+            good_mask = Y_arr < 5000.0
+            if np.any(good_mask):
+                g_vals = Y_arr[good_mask]
+                g_med = float(np.median(g_vals))
+                g_std = max(float(np.std(g_vals)), 1.0)
+                cap_val = float(np.max(g_vals)) + 2.5 * g_std
+                Y_clean = np.minimum(Y_arr, cap_val)
+            else:
+                Y_clean = Y_arr.copy()
+            y_mean = float(np.mean(Y_clean))
+            y_std = max(float(np.std(Y_clean)), 1e-6)
+            y_norm = (Y_clean - y_mean) / y_std
+
+            # Candidate pool inside trust region around x_center (sparse perturbation mask)
+            lb = np.clip(x_center - 0.5 * L, 0.0, 1.0)
+            ub = np.clip(x_center + 0.5 * L, 0.0, 1.0)
+            n_pool = 360
+            U_rand = np.random.rand(n_pool, n)
+            X_pool = lb[None, :] + U_rand * (ub - lb)[None, :]
+            mask = np.random.rand(n_pool, n) < prob_perturb
+            # Guarantee at least 1 perturbed dim per candidate
+            empty_rows = ~np.any(mask, axis=1)
+            if np.any(empty_rows):
+                mask[empty_rows, np.random.randint(0, n, size=int(np.sum(empty_rows)))] = True
+            X_cand = np.where(mask, X_pool, x_center[None, :])
+
+            # Fit Matérn-5/2 GP with adaptive lengthscale tied to trust-region width
+            ls = max(0.15, 0.65 * L * math.sqrt(float(n)))
+            K = _matern52(X_arr, X_arr, ls) + 1e-3 * np.eye(len(X_arr))
+            try:
+                L_chol = np.linalg.cholesky(K)
+                alpha = np.linalg.solve(L_chol.T, np.linalg.solve(L_chol, y_norm))
+                K_s = _matern52(X_cand, X_arr, ls)
+                mu = K_s @ alpha
+                V = np.linalg.solve(L_chol, K_s.T)
+                var = np.maximum(1.0 - np.sum(V * V, axis=0), 1e-6)
+                std = np.sqrt(var)
+
+                # Pre-filter to top-60 promising candidates by LCB, then run exact correlated Thompson Sampling!
+                lcb = mu - 1.5 * std
+                top_m = min(60, n_pool)
+                top_idx = np.argpartition(lcb, top_m - 1)[:top_m]
+                X_top = X_cand[top_idx]
+                mu_top = mu[top_idx]
+                K_tt = _matern52(X_top, X_top, ls)
+                V_top = V[:, top_idx]
+                Cov_top = K_tt - (V_top.T @ V_top)
+                Cov_top = 0.5 * (Cov_top + Cov_top.T) + 1e-5 * np.eye(top_m)
+                L_post = np.linalg.cholesky(Cov_top)
+
+                k_gen = min(q_batch, self.max_evals - self.eval_count)
+                chosen = []
+                used_local = set()
+                for _ in range(k_gen):
+                    sample = mu_top + L_post @ np.random.randn(top_m)
+                    order = np.argsort(sample)
+                    pick = int(order[0])
+                    for oi in order:
+                        if int(oi) not in used_local:
+                            pick = int(oi)
+                            break
+                    used_local.add(pick)
+                    chosen.append(X_top[pick].copy())
+            except np.linalg.LinAlgError:
+                # Safe fallback if covariance matrix is ill-conditioned
+                k_gen = min(q_batch, self.max_evals - self.eval_count)
+                chosen = [X_cand[i].copy() for i in range(k_gen)]
+
+            if self.fast_sim and len(chosen) > 1:
+                batch_f = self.evaluate_batch_u(chosen)
+            else:
+                batch_f = []
+                for c in chosen:
+                    if self.eval_count >= self.max_evals or self.stop_event.is_set():
+                        break
+                    batch_f.append(self.evaluate_u(c))
+
+            if not batch_f:
+                break
+
+            for c, fv in zip(chosen, batch_f):
+                X_obs.append(c.copy())
+                Y_obs.append(float(fv))
+
+            # Update trust region length L
+            if min(batch_f) < (prev_best - 1e-3):
+                succ_count += 1
+                fail_count = 0
+                if succ_count >= succ_tol:
+                    L = min(L_max, L * 1.5)
+                    succ_count = 0
+            else:
+                fail_count += 1
+                succ_count = 0
+                if fail_count >= fail_tol:
+                    L = max(L_min, L * 0.5)
+                    fail_count = 0
 
     def _run_one_plus_one_es(self, x0):
         """Fast (1+1)-ES with 1/5th success rule — shows quick improvements immediately."""
@@ -900,6 +1773,8 @@ class BlackBoxOptimizer:
         try:
             if self.method == "CMA-ES":
                 self._run_cma_es(x0)
+            elif self.method == "TuRBO":
+                self._run_turbo(x0)
             elif self.method == "Nelder-Mead":
                 self._run_nelder_mead(x0)
             elif self.method == "Powell":
@@ -909,8 +1784,8 @@ class BlackBoxOptimizer:
         except OptimizationStopped:
             pass
         finally:
-            # Always restore best-found gains to the active aircraft's .ini file!
-            write_gains_ini(self.best_params, self.gains_path)
+            # Always restore best-found gains to the active aircraft's .ini file with completed eval count!
+            write_gains_ini(self.best_params, self.gains_path, tuned_evals=self.eval_count)
         return self.best_params, self.best_cost, self.best_breakdown
 
 

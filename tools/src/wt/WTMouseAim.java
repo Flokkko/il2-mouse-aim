@@ -27,6 +27,18 @@ import com.maddox.rts.Time;
  */
 public class WTMouseAim {
     private static WTMouseAim instance = null;
+    private static String runtimeDir = "WTMouseAim/runtime";
+    private static boolean isParallelWorker = false;
+
+    public static String getRuntimeDir() {
+        return runtimeDir;
+    }
+
+    public static String runtimeFile(String name) {
+        StringBuffer sb = new StringBuffer(runtimeDir.length() + name.length() + 2);
+        sb.append(runtimeDir).append('/').append(name);
+        return sb.toString();
+    }
 
     public final WTConfig cfg = new WTConfig();
     private final WTInstructor instructor = new WTInstructor();
@@ -86,6 +98,14 @@ public class WTMouseAim {
     private java.awt.Robot cursorRobot = null;
     private boolean pendingWarp = false;
     private long lastWarpMs = 0L;
+    private long lastWheelMs = 0L;
+    private long lastAbsApplyMs = 0L;
+    private int prevApplyAbsX = 0;
+    private int prevApplyAbsY = 0;
+    private double prevApplyAimAz = 0.0;
+    private double prevApplyAimPitch = 0.0;
+    private double prevApplyFreeAz = 0.0;
+    private double prevApplyFreePitch = 0.0;
 
     // Manual override keys
     private boolean keyPitchDown = false;
@@ -138,13 +158,18 @@ public class WTMouseAim {
     private long debugStartTime = 0L;
     private long lastDebugLogTime = 0L;
 
-    // External time-compression control (WTMouseAim/timespeed.txt)
+    // External time-compression & automated mission switching
     private long lastSpeedPollMs = 0L;
     private long lastSpeedMtime = -1L;
     private boolean timeSpeedReflectDone = false;
     private Method timeSetSpeedM = null;
     private Method timeGetSpeedM = null;
     private java.lang.reflect.Field timeSpeedField = null;
+    private long lastMissionPollMs = 0L;
+    private boolean flyableDumped = false;
+    private boolean missionSwitchPending = false;
+    private long missionSwitchStartMs = 0L;
+    private Method timeSetPauseM = null;
 
     // Scratch vectors
     private final Vector3d tmpC0 = new Vector3d();
@@ -236,9 +261,52 @@ public class WTMouseAim {
     private void init() {
         if (initialized) return;
         initialized = true;
+        // Claim a parallel worker slot atomically (supports simultaneous parallel launches!)
+        // Checks WTMouseAim/runtime/claim_w0.txt .. claim_w11.txt using atomic File.renameTo(),
+        // with fallback to legacy next_worker_id.txt.
+        try {
+            String wid = null;
+            for (int slot = 0; slot < 16; slot++) {
+                StringBuffer sbSrc = new StringBuffer(44);
+                sbSrc.append("WTMouseAim/runtime/claim_w").append(slot).append(".txt");
+                java.io.File src = new java.io.File(sbSrc.toString());
+                if (src.exists()) {
+                    StringBuffer sbDst = new StringBuffer(52);
+                    sbDst.append("WTMouseAim/runtime/claimed_w").append(slot).append('_').append(System.currentTimeMillis()).append(".txt");
+                    java.io.File dst = new java.io.File(sbDst.toString());
+                    if (src.renameTo(dst)) {
+                        try { dst.delete(); } catch (Throwable ignore) {}
+                        wid = String.valueOf(slot);
+                        break;
+                    }
+                }
+            }
+            if (wid == null) {
+                java.io.File wf = new java.io.File("WTMouseAim/runtime/next_worker_id.txt");
+                if (wf.exists() && wf.length() > 0L) {
+                    java.io.BufferedReader br = null;
+                    try {
+                        br = new java.io.BufferedReader(new java.io.FileReader(wf));
+                        wid = br.readLine();
+                    } finally {
+                        if (br != null) { try { br.close(); } catch (Throwable ignore) {} }
+                    }
+                    try { wf.delete(); } catch (Throwable ignore) {}
+                }
+            }
+            if (wid != null) {
+                wid = wid.trim();
+                if (wid.length() > 0) {
+                    StringBuffer rb = new StringBuffer(36);
+                    rb.append("WTMouseAim/runtime/w").append(wid);
+                    runtimeDir = rb.toString();
+                    isParallelWorker = true;
+                }
+            }
+        } catch (Throwable ignore) {}
         try {
             new java.io.File("WTMouseAim/planes").mkdirs();
-            new java.io.File("WTMouseAim/runtime").mkdirs();
+            new java.io.File(runtimeDir).mkdirs();
             new java.io.File("WTMouseAim/presets").mkdirs();
         } catch (Throwable ignore) {}
         cfg.loadOrCreate("WTMouseAim/MouseAim.ini");
@@ -362,9 +430,24 @@ public class WTMouseAim {
             int dy = ((Integer) args[1]).intValue();
             int dz = (args.length >= 3 && args[2] instanceof Integer) ? ((Integer) args[2]).intValue() : 0;
             long nowMs = System.currentTimeMillis();
-            // Under mouseUse=1 (MouseWin), msgMouseAbsMove drives aiming cleanly; ignore msgMouseMove (dx, dy).
-            if (winCursorLocked && (pendingWarp || (nowMs - lastAbsMoveMs) < 500L)) {
-                if (dz != 0 && cfg.scrollThrottle) queueScrollThrottle(dz);
+            if (dz != 0) {
+                lastWheelMs = nowMs;
+                // If MouseWin fired its bogus screen-coord msgMouseAbsMove right BEFORE this wheel event, roll it back!
+                if ((nowMs - lastAbsApplyMs) <= 35L) {
+                    lastAbsX = prevApplyAbsX;
+                    lastAbsY = prevApplyAbsY;
+                    aimAz = prevApplyAimAz;
+                    aimPitch = prevApplyAimPitch;
+                    freeAz = prevApplyFreeAz;
+                    freePitch = prevApplyFreePitch;
+                    updateAimDirVector();
+                    lastAbsApplyMs = 0L;
+                }
+                if (cfg.scrollThrottle) queueScrollThrottle(dz);
+                return;
+            }
+            // Under mouseUse=1 (MouseWin), msgMouseAbsMove drives aiming cleanly; ignore msgMouseMove (dx, dy) completely.
+            if (winCursorLocked) {
                 return;
             }
             processMouseDelta(dx, dy, dz);
@@ -376,6 +459,28 @@ public class WTMouseAim {
             lastAbsZ = z;
             long nowMs = System.currentTimeMillis();
             lastAbsMoveMs = nowMs;
+
+            // Scroll wheel events in MouseWin emit a bogus msgMouseAbsMove using desktop screen coords instead of
+            // client coords (jumping by exact windowPosX/Y, then jumping back on next move). Ignore & keep lastAbsX/Y!
+            if (dz != 0) {
+                lastWheelMs = nowMs;
+                // If MouseWin fired its bogus screen-coord msgMouseAbsMove right BEFORE this wheel event, roll it back!
+                if ((nowMs - lastAbsApplyMs) <= 35L) {
+                    lastAbsX = prevApplyAbsX;
+                    lastAbsY = prevApplyAbsY;
+                    aimAz = prevApplyAimAz;
+                    aimPitch = prevApplyAimPitch;
+                    freeAz = prevApplyFreeAz;
+                    freePitch = prevApplyFreePitch;
+                    updateAimDirVector();
+                    lastAbsApplyMs = 0L;
+                }
+                if (cfg.scrollThrottle) queueScrollThrottle(dz);
+                return;
+            }
+            if ((nowMs - lastWheelMs) < 90L) {
+                return;
+            }
 
             if (!hasLastAbs) {
                 hasLastAbs = true;
@@ -409,6 +514,26 @@ public class WTMouseAim {
                     pendingWarp = false;
                 }
             }
+
+            // Guard against MouseWin WM_MOUSEWHEEL emitting desktop screen coords (shifted by +/-(winX+border, -(winY+titlebar)))
+            int winX = getMainWindowInt(mainWindowPosXM, 0);
+            int winY = getMainWindowInt(mainWindowPosYM, 0);
+            if (winX != 0 || winY != 0) {
+                boolean matchFwd = (dx >= winX - 24 && dx <= winX + 32) && (dy <= -(winY - 12) && dy >= -(winY + 52));
+                boolean matchRev = (dx <= -(winX - 24) && dx >= -(winX + 32)) && (dy >= (winY - 12) && dy <= (winY + 52));
+                if (matchFwd || matchRev) {
+                    return;
+                }
+            }
+
+            // Snapshot pre-apply state so if a WM_MOUSEWHEEL msgMouseMove arrives right after this, we can roll back cleanly
+            prevApplyAbsX = lastAbsX;
+            prevApplyAbsY = lastAbsY;
+            prevApplyAimAz = aimAz;
+            prevApplyAimPitch = aimPitch;
+            prevApplyFreeAz = freeAz;
+            prevApplyFreePitch = freePitch;
+            lastAbsApplyMs = nowMs;
 
             lastAbsX = x;
             lastAbsY = y;
@@ -614,8 +739,32 @@ public class WTMouseAim {
     private void onPreRenderHUD(Main3D main3d) {
         ensureListeners();
         pollTimeSpeed();
+        if (!flyableDumped) {
+            dumpFlyablePlanesOnce();
+        }
+        pollLoadMission();
+        if (missionSwitchPending) {
+            if ((System.currentTimeMillis() - missionSwitchStartMs) > 4000L) {
+                missionSwitchPending = false;
+            } else {
+                return;
+            }
+        }
 
         Aircraft player = World.getPlayerAircraft();
+        FlightModel pfmDeadCheck = World.getPlayerFM();
+        FlightModelMain pfmFast = pfmDeadCheck;
+        if (pfmFast == null && player != null) {
+            pfmFast = player.FM;
+        }
+        if (isParallelWorker && pfmFast != null) {
+            if (WTFastSim.pollAndRun(pfmFast, instructor, cfg)) {
+                return;
+            }
+        }
+        if (player == null || pfmDeadCheck == null || pfmDeadCheck.isReadyToDie()) {
+            autoTest.checkDeadTrigger(Time.real());
+        }
         if (player != lastPlayer) {
             lastPlayer = player;
             cameraAttached = false;
@@ -636,7 +785,8 @@ public class WTMouseAim {
         }
 
         // Under mouseUse=1 (MouseWin): hide & center-lock cursor during active flight, release cleanly in menus/Alt-Tab
-        boolean wantWinLock = enabled && isInActiveFlight() && isMainWindowFocused();
+        // Parallel background workers never lock the cursor so they don't steal mouse control!
+        boolean wantWinLock = !isParallelWorker && enabled && isInActiveFlight() && isMainWindowFocused();
         if (wantWinLock != winCursorLocked) {
             setWinCursorLock(wantWinLock);
             winCursorLocked = wantWinLock;
@@ -874,11 +1024,17 @@ public class WTMouseAim {
         if (fm.isReadyToDie()) return;
 
         // Sync aim direction & per-aircraft parameter file immediately on first tick of a new mission/aircraft
+        if (missionSwitchPending) return;
         if (fm != lastSyncedFM) {
             lastSyncedFM = fm;
             syncAircraftProfile(World.getPlayerAircraft());
             logAircraftInfo(fm);
             syncAimToPlayer();
+        }
+
+        // Separate headless fast-sim runner (triggered only by WTMouseAim/runtime/run_fast_sim.txt)
+        if (WTFastSim.pollAndRun(fm, instructor, cfg)) {
+            return;
         }
 
         // Automated in-game sim-time calibration & graphing benchmark (triggered by WTMouseAim/run_test.txt)
@@ -952,11 +1108,8 @@ public class WTMouseAim {
         if ((now - lastSpeedPollMs) < 150L) return;
         lastSpeedPollMs = now;
         try {
-            java.io.File f = new java.io.File("WTMouseAim/runtime/timespeed.txt");
+            java.io.File f = new java.io.File(runtimeFile("timespeed.txt"));
             if (!f.exists() || f.length() == 0L) return;
-            long mt = f.lastModified();
-            if (mt == lastSpeedMtime) return;
-            lastSpeedMtime = mt;
 
             java.io.BufferedReader br = null;
             String s = null;
@@ -966,6 +1119,7 @@ public class WTMouseAim {
             } finally {
                 if (br != null) { try { br.close(); } catch (Throwable ignore) {} }
             }
+            try { f.delete(); } catch (Throwable ignore) {}
             if (s == null) return;
             s = s.trim();
             if (s.length() == 0) return;
@@ -974,6 +1128,251 @@ public class WTMouseAim {
             if (req > 4096.0f) req = 4096.0f;
             applyTimeSpeed(req);
         } catch (Throwable ignore) {
+        }
+    }
+
+    private void dumpFlyablePlanesOnce() {
+        flyableDumped = true;
+        PrintWriter pw = null;
+        try {
+            Class mainCls = Class.forName("com.maddox.il2.game.Main");
+            Object mainCur = mainCls.getMethod("cur", new Class[0]).invoke(null, new Object[0]);
+            if (mainCur == null) return;
+            java.lang.reflect.Field acField = mainCls.getField("airClasses");
+            Object listObj = acField.get(mainCur);
+            if (!(listObj instanceof java.util.List)) return;
+            java.util.List list = (java.util.List) listObj;
+
+            Class propCls = Class.forName("com.maddox.rts.Property");
+            Class objCls = Class.forName("java.lang.Object");
+            Class strCls = Class.forName("java.lang.String");
+            Method propValM = propCls.getMethod("value", new Class[] { objCls, strCls, objCls });
+
+            new java.io.File(runtimeDir).mkdirs();
+            pw = new PrintWriter(new FileWriter(runtimeFile("flyable_planes.txt"), false));
+            for (int i = 0; i < list.size(); i++) {
+                Object item = list.get(i);
+                if (!(item instanceof Class)) continue;
+                Class acCls = (Class) item;
+                Object ckpt = null;
+                try {
+                    ckpt = propValM.invoke(null, new Object[] { acCls, "cockpitClass", null });
+                } catch (Throwable ignore) {}
+                if (ckpt == null) continue;
+                String cn = acCls.getName();
+                int dot = cn.lastIndexOf('.');
+                if (dot >= 0) cn = cn.substring(dot + 1);
+                if (cn.length() > 0 && !"Placeholder".equals(cn)) {
+                    pw.println(cn);
+                }
+            }
+            pw.flush();
+        } catch (Throwable t) {
+            logOnce("dumpFlyablePlanesOnce error", t);
+        } finally {
+            if (pw != null) { try { pw.close(); } catch (Throwable ignore) {} }
+        }
+    }
+
+    private void setTimePause(boolean paused) {
+        try {
+            if (timeSetPauseM == null) {
+                Class tCls = Class.forName("com.maddox.rts.Time");
+                timeSetPauseM = tCls.getMethod("setPause", new Class[] { Boolean.TYPE });
+            }
+            timeSetPauseM.invoke(null, new Object[] { paused ? Boolean.TRUE : Boolean.FALSE });
+        } catch (Throwable ignore) {}
+    }
+
+    private void pollLoadMission() {
+        if (missionSwitchPending) return;
+        long now = System.currentTimeMillis();
+        if ((now - lastMissionPollMs) < 250L) return;
+        lastMissionPollMs = now;
+        java.io.File f = new java.io.File(runtimeFile("load_mission.txt"));
+        if (!f.exists() || f.length() == 0L) return;
+
+        String misPath = null;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.FileReader(f));
+            misPath = br.readLine();
+        } catch (Throwable ignore) {
+        } finally {
+            if (br != null) { try { br.close(); } catch (Throwable ignore) {} }
+        }
+        try { f.delete(); } catch (Throwable ignore) {}
+        if (misPath == null) return;
+        misPath = misPath.trim();
+        if (misPath.length() == 0) return;
+
+        // Strip accidental leading Missions/ prefix since Mission.load() prepends Missions/ automatically
+        if (misPath.startsWith("Missions/") || misPath.startsWith("missions/")) {
+            misPath = misPath.substring(9);
+        }
+
+        // Defer mission teardown/load to IL-2's native RTS MsgAction loop
+        missionSwitchPending = true;
+        missionSwitchStartMs = System.currentTimeMillis();
+        applyTimeSpeed(1.0f);
+        double delaySec = (World.getPlayerAircraft() == null) ? 0.6 : 0.15;
+        if (World.getPlayerAircraft() != null) {
+            setTimePause(true);
+        }
+        final String targetMis = misPath;
+        try {
+            new com.maddox.rts.MsgAction(64, delaySec, targetMis) {
+                public void doAction(Object param) {
+                    executeMissionSwitch((String) param);
+                }
+            };
+        } catch (Throwable t) {
+            missionSwitchPending = false;
+            setTimePause(false);
+            StringBuffer eb = new StringBuffer(64);
+            eb.append("ERR MsgAction: ").append(t.getClass().getName());
+            writeMissionStatus(eb.toString());
+        }
+    }
+
+    private void resetTimeOverflow() {
+        try {
+            Class tCls = Class.forName("com.maddox.rts.Time");
+            java.lang.reflect.Field[] fs = tCls.getDeclaredFields();
+            for (int i = 0; i < fs.length; i++) {
+                String fn = fs[i].getName().toLowerCase();
+                if (fn.indexOf("overflow") >= 0) {
+                    fs[i].setAccessible(true);
+                    Class ft = fs[i].getType();
+                    if (ft == Integer.TYPE) fs[i].setInt(null, 0);
+                    else if (ft == Long.TYPE) fs[i].setLong(null, 0L);
+                }
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private void executeMissionSwitch(String misPath) {
+        String statusMsg = "OK";
+        try {
+            applyTimeSpeed(1.0f);
+            setTimePause(true);
+            resetTimeOverflow();
+            clearManualKeys();
+            lmbHeld = false;
+            zoomActive = false;
+            freeLookHeld = false;
+
+            // Detach custom camera hook cleanly before destroying the aircraft/mission
+            if (cameraAttached) {
+                try {
+                    Main3D m3d = Main3D.cur3D();
+                    if (m3d != null && m3d.camera3D != null && m3d.camera3D.pos != null) {
+                        m3d.camera3D.pos.changeBase(null, null, false);
+                    }
+                } catch (Throwable ignore) {}
+                cameraAttached = false;
+            }
+            if (debugLog != null) {
+                try { debugLog.flush(); debugLog.close(); } catch (Throwable ignore) {}
+                debugLog = null;
+            }
+
+            StringBuffer checkPath = new StringBuffer(80);
+            checkPath.append("Missions/").append(misPath);
+            if (!new java.io.File(checkPath.toString()).exists()) {
+                throw new java.io.FileNotFoundException(checkPath.toString());
+            }
+
+            Class mainCls = Class.forName("com.maddox.il2.game.Main");
+            Object mainCur = mainCls.getMethod("cur", new Class[0]).invoke(null, new Object[0]);
+            java.lang.reflect.Field misF = mainCls.getField("mission");
+            Object oldMis = misF.get(mainCur);
+            if (oldMis != null) {
+                try {
+                    Boolean isD = (Boolean) oldMis.getClass().getMethod("isDestroyed", new Class[0]).invoke(oldMis, new Object[0]);
+                    if (isD == null || !isD.booleanValue()) {
+                        oldMis.getClass().getMethod("destroy", new Class[0]).invoke(oldMis, new Object[0]);
+                    }
+                } catch (Throwable ignore) {}
+            }
+            try { System.gc(); } catch (Throwable ignore) {}
+            Class misCls = Class.forName("com.maddox.il2.game.Mission");
+            // Ensure single-player server NetServerParams + NetLocalControl (required when switching out of Intro track!)
+            try {
+                Boolean isSrv = (Boolean) misCls.getMethod("isServer", new Class[0]).invoke(null, new Object[0]);
+                if (isSrv == null || !isSrv.booleanValue()) {
+                    try {
+                        Class nmtCls = Class.forName("com.maddox.il2.net.NetMissionTrack");
+                        Boolean isP = (Boolean) nmtCls.getMethod("isPlaying", new Class[0]).invoke(null, new Object[0]);
+                        if (isP != null && isP.booleanValue()) {
+                            nmtCls.getMethod("stopPlaying", new Class[0]).invoke(null, new Object[0]);
+                        }
+                    } catch (Throwable ignore) {}
+                    try {
+                        java.lang.reflect.Field nspF = mainCls.getField("netServerParams");
+                        Object oldNsp = nspF.get(mainCur);
+                        if (oldNsp != null) {
+                            try { oldNsp.getClass().getMethod("destroy", new Class[0]).invoke(oldNsp, new Object[0]); } catch (Throwable ignore) {}
+                            nspF.set(mainCur, null);
+                        }
+                        Class nspCls = Class.forName("com.maddox.il2.net.NetServerParams");
+                        nspCls.newInstance();
+                        Object newNsp = nspF.get(mainCur);
+                        if (newNsp != null) {
+                            newNsp.getClass().getMethod("setMode", new Class[] { Integer.TYPE }).invoke(newNsp, new Object[] { new Integer(2) });
+                        }
+                        Class.forName("com.maddox.il2.net.NetLocalControl").newInstance();
+                    } catch (Throwable ignore) {}
+                }
+            } catch (Throwable ignore) {}
+            Class strCls = Class.forName("java.lang.String");
+            try {
+                misCls.getMethod("load", new Class[] { strCls }).invoke(null, new Object[] { misPath });
+            } catch (Throwable loadErr) {
+                if (misF.get(mainCur) == null) throw loadErr;
+            }
+            Object newMis = misF.get(mainCur);
+            if (newMis != null) {
+                try {
+                    newMis.getClass().getMethod("doBegin", new Class[0]).invoke(newMis, new Object[0]);
+                } catch (Throwable ignore) {}
+            }
+            setTimePause(false);
+            applyTimeSpeed(1.0f);
+            resetTimeOverflow();
+            lastPlayer = null;
+            lastSyncedFM = null;
+            cameraAttached = false;
+            StringBuffer okb = new StringBuffer(80);
+            okb.append("OK ").append(misPath);
+            statusMsg = okb.toString();
+        } catch (Throwable t) {
+            Throwable cause = t;
+            if (t instanceof java.lang.reflect.InvocationTargetException) {
+                Throwable inner = ((java.lang.reflect.InvocationTargetException) t).getTargetException();
+                if (inner != null) cause = inner;
+            }
+            StringBuffer erb = new StringBuffer(120);
+            erb.append("ERR ").append(cause.getClass().getName()).append(": ").append(cause.getMessage());
+            statusMsg = erb.toString();
+        } finally {
+            if (!"WAIT".equals(statusMsg)) {
+                missionSwitchPending = false;
+                writeMissionStatus(statusMsg);
+            }
+        }
+    }
+
+    private static void writeMissionStatus(String statusMsg) {
+        PrintWriter pw = null;
+        try {
+            new java.io.File(runtimeDir).mkdirs();
+            pw = new PrintWriter(new FileWriter(runtimeFile("load_mission_status.txt"), false));
+            pw.println(statusMsg);
+            pw.flush();
+        } catch (Throwable ignore) {
+        } finally {
+            if (pw != null) { try { pw.close(); } catch (Throwable ignore) {} }
         }
     }
 
@@ -1012,8 +1411,8 @@ public class WTMouseAim {
             showToast(msg.toString(), 1500L);
             PrintWriter pw = null;
             try {
-                new java.io.File("WTMouseAim/runtime").mkdirs();
-                pw = new PrintWriter(new FileWriter("WTMouseAim/runtime/timespeed_status.txt", false));
+                new java.io.File(runtimeDir).mkdirs();
+                pw = new PrintWriter(new FileWriter(runtimeFile("timespeed_status.txt"), false));
                 pw.println(actual);
                 pw.flush();
             } finally {
@@ -1047,11 +1446,12 @@ public class WTMouseAim {
     }
 
     private void logAircraftInfo(FlightModelMain fm) {
+        if (isParallelWorker) return;
         PrintWriter pw = null;
         try {
-            new java.io.File("WTMouseAim/runtime").mkdirs();
+            new java.io.File(runtimeDir).mkdirs();
             Aircraft pl = World.getPlayerAircraft();
-            pw = new PrintWriter(new FileWriter("WTMouseAim/runtime/aircraft.txt", true));
+            pw = new PrintWriter(new FileWriter(runtimeFile("aircraft.txt"), true));
             StringBuffer sb = new StringBuffer(160);
             sb.append(pl != null ? pl.getClass().getName() : "?");
             sb.append(" SensPitch=").append(fm.SensPitch);
@@ -1069,13 +1469,14 @@ public class WTMouseAim {
     }
 
     private void logTelemetry(FlightModelMain fm) {
+        if (isParallelWorker) return;
         long now = Time.real();
         if (lastDebugLogTime != 0L && (now - lastDebugLogTime) < 20L) return; // 50 Hz
         lastDebugLogTime = now;
         try {
             if (debugLog == null) {
-                new java.io.File("WTMouseAim/runtime").mkdirs();
-                debugLog = new PrintWriter(new FileWriter("WTMouseAim/runtime/debug.csv", false));
+                new java.io.File(runtimeDir).mkdirs();
+                debugLog = new PrintWriter(new FileWriter(runtimeFile("debug.csv"), false));
                 debugStartTime = now;
                 debugLog.println("t,spd_kmh,aoa,aos,aim_az,aim_el,nose_az,nose_el,tot_err,p_err,y_err,r_err,p_rate,y_rate,r_rate,elev,ail,rud,p_i,y_i,r_i,stall");
                 debugLog.flush();

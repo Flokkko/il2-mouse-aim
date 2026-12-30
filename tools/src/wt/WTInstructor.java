@@ -85,6 +85,9 @@ public class WTInstructor {
     private long lastGainsMtime = -1L;
     private String activePlaneId = "_default";
     private String activeGainsPath = "WTMouseAim/planes/_default.ini";
+    private double lastOverspeedFrac = 0.0;
+    public boolean headlessMode = false;
+    private final double[] tmpCmds = new double[3];
 
     // Status & telemetry fields
     public boolean stallLimiting = false;
@@ -186,8 +189,8 @@ public class WTInstructor {
     private static void writeCurrentPlaneMarker(String planeId) {
         PrintWriter pw = null;
         try {
-            new File("WTMouseAim/runtime").mkdirs();
-            pw = new PrintWriter(new FileWriter("WTMouseAim/runtime/current_plane.txt", false));
+            new File(WTMouseAim.getRuntimeDir()).mkdirs();
+            pw = new PrintWriter(new FileWriter(WTMouseAim.runtimeFile("current_plane.txt"), false));
             pw.println(planeId);
             pw.flush();
         } catch (Throwable ignore) {
@@ -220,6 +223,52 @@ public class WTInstructor {
         loadGainsFromFile(f);
     }
 
+    public void applyKeyValueCsv(String csvLine) {
+        if (csvLine == null || csvLine.length() == 0) return;
+        int start = 0;
+        int len = csvLine.length();
+        while (start < len) {
+            int comma = csvLine.indexOf(',', start);
+            if (comma < 0) comma = len;
+            int eq = csvLine.indexOf('=', start);
+            if (eq > start && eq < comma) {
+                try {
+                    String k = csvLine.substring(start, eq).trim();
+                    double v = Double.parseDouble(csvLine.substring(eq + 1, comma).trim());
+                    applySingleParam(k, v);
+                } catch (Throwable ignore) {}
+            }
+            start = comma + 1;
+        }
+    }
+
+    private void applySingleParam(String k, double v) {
+        if ("predSteps".equalsIgnoreCase(k)) predSteps = (int) Math.round(v);
+        else if ("predStepDt".equalsIgnoreCase(k)) predStepDt = v;
+        else if ("predElevCoeff".equalsIgnoreCase(k)) predElevCoeff = v;
+        else if ("predAilCoeff".equalsIgnoreCase(k)) predAilCoeff = v;
+        else if ("predRudCoeff".equalsIgnoreCase(k)) predRudCoeff = v;
+        else if ("predAccWeight".equalsIgnoreCase(k)) predAccWeight = v;
+        else if ("predLevelGain".equalsIgnoreCase(k)) predLevelGain = v;
+        else if ("predLevelDeg".equalsIgnoreCase(k)) predLevelDeg = v;
+        else if ("maxAutoElev".equalsIgnoreCase(k)) maxAutoElev = v;
+        else if ("pitchDampTurn".equalsIgnoreCase(k)) pitchDampTurn = v;
+        else if ("pitchDampFine".equalsIgnoreCase(k)) pitchDampFine = v;
+        else if ("rollDamp".equalsIgnoreCase(k)) rollDamp = v;
+        else if ("yawDampFine".equalsIgnoreCase(k)) yawDampFine = v;
+        else if ("yawDampBank".equalsIgnoreCase(k)) yawDampBank = v;
+        else if ("rudLeadGain".equalsIgnoreCase(k)) rudLeadGain = v;
+        else if ("qHighExp".equalsIgnoreCase(k)) qHighExp = v;
+        else if ("aoaFFGain".equalsIgnoreCase(k)) aoaFFGain = v;
+        else if ("aosFFGain".equalsIgnoreCase(k)) aosFFGain = v;
+        else if ("bankTopRudGain".equalsIgnoreCase(k)) bankTopRudGain = v;
+        else if ("bankGravRudGain".equalsIgnoreCase(k)) bankGravRudGain = v;
+        else if ("refSensPitch".equalsIgnoreCase(k)) refSensPitch = v;
+        else if ("aoaLimitStart".equalsIgnoreCase(k)) aoaLimitStart = v;
+        else if ("qRefSpeed".equalsIgnoreCase(k)) qRefSpeed = v;
+        else if ("qScaleExp".equalsIgnoreCase(k)) qScaleExp = v;
+    }
+
     private void loadGainsFromFile(File f) {
         if (f == null || !f.exists()) return;
         BufferedReader br = null;
@@ -233,30 +282,7 @@ public class WTInstructor {
                 if (eq <= 0) continue;
                 String k = line.substring(0, eq).trim();
                 double v = Double.parseDouble(line.substring(eq + 1).trim());
-                if ("predSteps".equalsIgnoreCase(k)) predSteps = (int) Math.round(v);
-                else if ("predStepDt".equalsIgnoreCase(k)) predStepDt = v;
-                else if ("predElevCoeff".equalsIgnoreCase(k)) predElevCoeff = v;
-                else if ("predAilCoeff".equalsIgnoreCase(k)) predAilCoeff = v;
-                else if ("predRudCoeff".equalsIgnoreCase(k)) predRudCoeff = v;
-                else if ("predAccWeight".equalsIgnoreCase(k)) predAccWeight = v;
-                else if ("predLevelGain".equalsIgnoreCase(k)) predLevelGain = v;
-                else if ("predLevelDeg".equalsIgnoreCase(k)) predLevelDeg = v;
-                else if ("maxAutoElev".equalsIgnoreCase(k)) maxAutoElev = v;
-                else if ("pitchDampTurn".equalsIgnoreCase(k)) pitchDampTurn = v;
-                else if ("pitchDampFine".equalsIgnoreCase(k)) pitchDampFine = v;
-                else if ("rollDamp".equalsIgnoreCase(k)) rollDamp = v;
-                else if ("yawDampFine".equalsIgnoreCase(k)) yawDampFine = v;
-                else if ("yawDampBank".equalsIgnoreCase(k)) yawDampBank = v;
-                else if ("rudLeadGain".equalsIgnoreCase(k)) rudLeadGain = v;
-                else if ("qHighExp".equalsIgnoreCase(k)) qHighExp = v;
-                else if ("aoaFFGain".equalsIgnoreCase(k)) aoaFFGain = v;
-                else if ("aosFFGain".equalsIgnoreCase(k)) aosFFGain = v;
-                else if ("bankTopRudGain".equalsIgnoreCase(k)) bankTopRudGain = v;
-                else if ("bankGravRudGain".equalsIgnoreCase(k)) bankGravRudGain = v;
-                else if ("refSensPitch".equalsIgnoreCase(k)) refSensPitch = v;
-                else if ("aoaLimitStart".equalsIgnoreCase(k)) aoaLimitStart = v;
-                else if ("qRefSpeed".equalsIgnoreCase(k)) qRefSpeed = v;
-                else if ("qScaleExp".equalsIgnoreCase(k)) qScaleExp = v;
+                applySingleParam(k, v);
             }
         } catch (Throwable ignore) {
         } finally {
@@ -362,7 +388,9 @@ public class WTInstructor {
         if (fm == null || fm.CT == null || fm.Or == null || dt <= 0.0001f || dt > 0.25f) {
             return;
         }
-        pollGainsFile();
+        if (!headlessMode) {
+            pollGainsFile();
+        }
         Controls ct = fm.CT;
         double dtd = (double) dt;
 
@@ -437,15 +465,35 @@ public class WTInstructor {
         prevFwd.set(fwd);
         prevLeft.set(left);
 
-        // 3. Speed authority & dynamic-pressure gain schedule
+        // 3. Speed authority & dynamic-pressure gain schedule (uncapped 90..1800 km/h with true 1/V^2 overspeed protection)
         double speedKmh = (double) fm.getSpeedKMH();
         double airAuthority = smoothstep(35.0, 95.0, speedKmh) * (double) cfg.instructorStrength;
-        double spdClamped = clamp(speedKmh, 220.0, 700.0);
+        double vmaxKmh = getVmaxKmh(fm);
+        double effQRef = qRefSpeed;
+        if (vmaxKmh > 60.0) {
+            if (vmaxKmh < 340.0) {
+                effQRef = clamp(vmaxKmh * 0.72, 100.0, qRefSpeed);
+            } else if (vmaxKmh > 750.0) {
+                effQRef = clamp(vmaxKmh * 0.65, qRefSpeed, 950.0);
+            }
+        }
+        double spdClamped = clamp(speedKmh, 90.0, 2400.0);
+        double overspeedStart = (vmaxKmh > 60.0)
+            ? Math.max(effQRef * 1.18, vmaxKmh * 0.90)
+            : (effQRef * 1.25);
+        lastOverspeedFrac = smoothstep(overspeedStart, overspeedStart * 1.35, speedKmh);
         double qGain;
-        if (spdClamped <= qRefSpeed) {
-            qGain = clamp(Math.pow(qRefSpeed / spdClamped, qScaleExp), 1.0, 1.15);
+        if (spdClamped <= effQRef) {
+            qGain = clamp(Math.pow(effQRef / spdClamped, qScaleExp), 1.0, 1.65);
         } else {
-            qGain = clamp(Math.pow(qRefSpeed / spdClamped, qHighExp), 0.35, 1.0);
+            double baseQ = Math.pow(effQRef / spdClamped, qHighExp);
+            double fullInvQ = (effQRef * effQRef) / (spdClamped * spdClamped);
+            double ovW = smoothstep(effQRef * 1.05, overspeedStart, spdClamped);
+            double targetQ = baseQ + (Math.min(baseQ, fullInvQ) - baseQ) * ovW;
+            if (spdClamped > overspeedStart) {
+                targetQ *= (overspeedStart / spdClamped);
+            }
+            qGain = clamp(targetQ, 0.14, 1.0);
         }
 
         // 4. Local-space geometry & AoA/AoS
@@ -490,8 +538,8 @@ public class WTInstructor {
         smoothElevCap = clamp(smoothElevCap, 0.28, maxAutoElev);
         stallLimiting = (aoaErr > 0.02) || (smoothElevCap < maxAutoElev - 0.04);
 
-        // 6. Compute predictive pitch/roll + decoupled yaw commands
-        double[] cmds = new double[3];
+        // 6. Compute predictive pitch/roll + decoupled yaw commands (reuse tmpCmds: zero alloc per tick)
+        double[] cmds = tmpCmds;
         computePredictiveCommands(dtd, qGain, airAuthority, pitchAuth, aimDir, angleOffTargetDeg,
             localUp, localRight, aoaRad, aosRad, autoLvl, cmds);
 
@@ -500,10 +548,11 @@ public class WTInstructor {
         double rudCmd  = clamp(cmds[2] * airAuthority, -1.0, 1.0);
 
         // Compensate IL-2's ~75-90 ms rudder actuator slew lag using actual surface deflection ct.getRudder()
+        // Shut lead down completely in overspeed so high-q phase-lagged sign reversals are never amplified
         if (rudLeadGain > 0.0 && !keyYawLeft && !keyYawRight) {
             double actRud = (double) (ct.getRudder() - ct.getTrimRudderControl());
             if (cfg.invertRudder) actRud = -actRud;
-            double kLead = clamp(rudLeadGain, 0.0, 0.90);
+            double kLead = clamp(rudLeadGain, 0.0, 0.90) * (1.0 - lastOverspeedFrac);
             rudCmd = clamp(rudCmd + kLead * (rudCmd - actRud), -1.0, 1.0);
         }
 
@@ -561,9 +610,10 @@ public class WTInstructor {
         double wP = filtPitchRate;
         double wY = filtYawRate;
         double wR = filtRollRate;
-        double aP = filtPitchAcc * predAccWeight;
-        double aY = filtYawAcc   * predAccWeight;
-        double aR = filtRollAcc  * predAccWeight;
+        double accScale = predAccWeight * (1.0 - 0.65 * lastOverspeedFrac);
+        double aP = filtPitchAcc * accScale;
+        double aY = filtYawAcc   * accScale;
+        double aR = filtRollAcc  * accScale;
 
         double pFx = fwd.x,   pFy = fwd.y,   pFz = fwd.z;
         double pRx = right.x, pRy = right.y, pRz = right.z;
@@ -654,7 +704,9 @@ public class WTInstructor {
         double bankLevelW = smoothstep(0.65, 0.94, up.z);
         double fineYawW = smoothstep(16.0, 3.0, curErrDeg) * bankLevelW;
         double bankW = 1.0 - bankLevelW;
-        double sqrtQ = Math.sqrt(qGain);
+        // Above cruise speed (qGain < 1.0), scale rate damping by qGain and taper further in deep overspeed
+        // so fixed ~90 ms actuator lag cannot turn rate damping into 2.5-3 Hz positive feedback
+        double dampQ = (qGain < 1.0) ? (qGain * (1.0 - 0.50 * lastOverspeedFrac)) : Math.sqrt(qGain);
 
         double aoaFF = clamp(aoaRad * aoaFFGain, -0.45, 0.45) * qGain;
 
@@ -664,17 +716,24 @@ public class WTInstructor {
         // NEVER slams full bottom-rudder into the ground, plus direct anti-sag top-rudder when nose drops below aim!
         double alignW = smoothstep(0.45, 0.15, Math.abs(curRight));
         double noseSag = Math.max(0.0, aimDir.z - fwd.z);
-        double antiSagRud = right.z * (bankGravRudGain + clamp(noseSag * 3.5, 0.0, 0.55));
+        double antiSagRud = right.z * (bankGravRudGain + clamp(noseSag * 3.5, 0.0, 0.55)) * Math.min(1.0, qGain);
         double bankRudP = (curRight * alignW * bankTopRudGain * qGain + antiSagRud) * bankW;
-        double bankYawDamper = (-aosRad * 0.25 - instYawRate * yawDampBank * sqrtQ) * (1.0 - fineYawW);
-        double fineYawComp = (clamp(aosRad * aosFFGain, -0.55, 0.55) * qGain - instYawRate * yawDampFine * sqrtQ) * fineYawW;
+        double bankYawDamper = (-aosRad * 0.25 * Math.min(1.0, qGain) - instYawRate * yawDampBank * dampQ) * (1.0 - fineYawW);
+        double fineYawComp = (clamp(aosRad * aosFFGain, -0.55, 0.55) * qGain - instYawRate * yawDampFine * dampQ) * fineYawW;
 
         double finePitchW = smoothstep(22.0, 8.0, curErrDeg);
         double pitchDamp = pitchDampTurn + (pitchDampFine - pitchDampTurn) * finePitchW;
 
-        out[0] = (elevVal * qGain + aoaFF - filtPitchRate * pitchDamp * sqrtQ) * pitchAuth + elevTrim;
-        out[1] = (ailVal  - filtRollRate  * rollDamp) * qGain;
+        out[0] = (elevVal * qGain + aoaFF - filtPitchRate * pitchDamp * dampQ) * pitchAuth + elevTrim;
+        out[1] = ailVal * qGain - filtRollRate * rollDamp * dampQ;
         out[2] = fineRudP + bankRudP + bankYawDamper + fineYawComp + rudTrim;
+    }
+
+    private double getVmaxKmh(FlightModelMain fm) {
+        if (fm != null && fm.Vmax > 15.0f) {
+            return (double) fm.Vmax * 3.6;
+        }
+        return 0.0;
     }
 
     private void updateTrim(

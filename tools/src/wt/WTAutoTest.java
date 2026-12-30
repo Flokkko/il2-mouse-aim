@@ -77,12 +77,41 @@ public class WTAutoTest {
     private boolean resetReflectDone = false;
     private Method fmSetM = null;
     private Constructor vec3fCtor = null;
+    private java.lang.reflect.Field fmVmaxField = null;
+    private FlightModelMain lastResetFm = null;
     private double anchorX = 0.0;
     private double anchorY = 0.0;
     private boolean hasAnchor = false;
 
     public boolean isRunning() {
         return running;
+    }
+
+    public boolean checkDeadTrigger(long nowRealMs) {
+        if ((nowRealMs - lastPollRealMs) < 150L) return false;
+        lastPollRealMs = nowRealMs;
+        File trig = new File(WTMouseAim.runtimeFile("run_test.txt"));
+        if (!trig.exists() || trig.length() == 0L) return false;
+        String id = readTrim(trig);
+        if (id == null || id.length() == 0) return false;
+        try { trig.delete(); } catch (Throwable ignore) {}
+        running = false;
+        closeTrace();
+        PrintWriter pw = null;
+        try {
+            new File(WTMouseAim.getRuntimeDir()).mkdirs();
+            pw = new PrintWriter(new FileWriter(WTMouseAim.runtimeFile("score.txt"), false));
+            pw.println("Stage,TimeTo2Deg,TimeTo05Deg,FinalAvgErrDeg,FinalMaxWobbleDegS,OvershootDeg,MinErrDeg");
+            pw.println("AVERAGE,-1.00,-1.00,99.00,99.00,99.00,99.00");
+            StringBuffer rb = new StringBuffer(48);
+            rb.append("RUN_ID,").append(id);
+            pw.println(rb.toString());
+            pw.flush();
+        } catch (Throwable ignore) {
+        } finally {
+            if (pw != null) { try { pw.close(); } catch (Throwable ignore) {} }
+        }
+        return true;
     }
 
     public boolean checkTrigger(long nowSimMs, long nowRealMs, FlightModelMain fm, WTInstructor inst) {
@@ -131,6 +160,11 @@ public class WTAutoTest {
                 Class fmCls = Class.forName("com.maddox.il2.fm.FlightModelMain");
                 fmSetM = fmCls.getMethod("set", new Class[] { p3dCls, orCls, v3fCls });
                 vec3fCtor = v3fCls.getConstructor(new Class[] { Float.TYPE, Float.TYPE, Float.TYPE });
+                try { fmVmaxField = fmCls.getField("Vmax"); } catch (Throwable ignore) {}
+            }
+            if (fm != lastResetFm) {
+                lastResetFm = fm;
+                hasAnchor = false;
             }
             if (!hasAnchor && fm.Loc != null) {
                 anchorX = fm.Loc.x;
@@ -138,10 +172,25 @@ public class WTAutoTest {
                 hasAnchor = true;
             }
             if (fmSetM != null && vec3fCtor != null && hasAnchor) {
+                float resetSpeedMs = 108.0f;
+                if (fmVmaxField != null) {
+                    try {
+                        float vm = fmVmaxField.getFloat(fm);
+                        if (vm > 220.0f) vm = vm / 3.6f; // convert km/h -> m/s
+                        if (vm > 40.0f) {
+                            resetSpeedMs = vm * 0.72f;
+                            if (resetSpeedMs < 62.0f) resetSpeedMs = 62.0f;
+                            if (resetSpeedMs > 185.0f) resetSpeedMs = 185.0f;
+                        }
+                    } catch (Throwable ignore) {}
+                }
                 Point3d pt = new Point3d(anchorX, anchorY, 2200.0);
                 Orient or = new Orient(0.0f, 0.0f, 0.0f);
-                Object vel = vec3fCtor.newInstance(new Object[] { new Float(108.0f), new Float(0.0f), new Float(0.0f) });
+                Object vel = vec3fCtor.newInstance(new Object[] { new Float(resetSpeedMs), new Float(0.0f), new Float(0.0f) });
                 fmSetM.invoke(fm, new Object[] { pt, or, vel });
+            }
+            if (fm.CT != null && fm.CT.PowerControl < 0.6f) {
+                fm.CT.PowerControl = 0.85f;
             }
             Vector3d fmW = fm.getW();
             if (fmW != null) {

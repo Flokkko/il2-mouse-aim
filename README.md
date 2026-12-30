@@ -38,8 +38,9 @@ All keyboard bindings are configurable in `MouseAim.ini`.
 
 ## Configuration & Per-Aircraft Tuning
 - **`MouseAim.ini`** — mouse sensitivity, FOV, external camera distance/height, dynamic speed FOV, and keybindings.
-- **`planes\<PLANE_ID>.ini`** — per-aircraft flight-controller parameters, automatically loaded (or created from `planes\_default.ini`) whenever you spawn into an aircraft.
-- **`Launch Workbench.bat`** — opens the 60 FPS live telemetry & tuning workbench (`tools\live_graph.py`) with gain sliders, bulk-paste across aircraft variants, and an automated black-box optimizer (`tools\optimize_gains.py`).
+- **`planes\<PLANE_ID>.ini`** — **2,278 pre-tuned aircraft profiles** covering Stock/`#SAS` and all 4 B.A.T. eras (`#DOF3` WWI, `#TGA3` Golden Age, `#WAW3` WWII, `#JTW3` Jet Age), automatically loaded (or created from `planes\_default.ini`) whenever you spawn into an aircraft.
+- **`Launch Workbench.bat`** — opens the 60 FPS live telemetry & tuning workbench (`tools\live_graph.py`) with gain sliders, bulk-paste across aircraft variants, and an automated black-box optimizer (**TuRBO** & **CMA-ES**) supporting both live flight and zero-render **Fast-Sim** (`WTFastSim`).
+- **`Launch 6-Worker Batch Tuner.bat`** — runs up to 16 parallel `il2fb.exe` workers at 640×480 with batched **TuRBO / CMA-ES** Fast-Sim to auto-tune entire aircraft series in minutes.
 
 ## Building from Source (Optional)
 If you edit any Java file in `tools\src\wt\`, run:

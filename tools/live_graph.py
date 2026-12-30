@@ -1,10 +1,16 @@
+import ctypes
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 import tkinter as tk
 from collections import deque
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 import optimize_gains as optmod
 
@@ -361,12 +367,22 @@ class FastLiveGraph:
         tk.Entry(
             obar, textvariable=self.opt_evals, width=5, bg="#0f131a", fg="#ffffff",
             insertbackground="#ffffff", relief=tk.FLAT, font=("Consolas", 9, "bold"), justify="center"
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        self.opt_fast_sim = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            obar, text="Fast-Sim", variable=self.opt_fast_sim,
+            bg="#171d27", fg="#81c784", selectcolor="#0f131a",
+            activebackground="#171d27", activeforeground="#a5d6a7",
+            font=("Segoe UI", 8, "bold")
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         self.opt_btn = self.mk_btn(obar, "Start Optimize", self.on_toggle_optimize, "#1e5631", "#2b7a46")
         self.opt_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.mk_btn(obar, "Load Best", self.on_load_best, "#254434", "#325e48").pack(side=tk.LEFT, padx=(0, 10))
+        self.mk_btn(obar, "Load Best", self.on_load_best, "#254434", "#325e48").pack(side=tk.LEFT, padx=(0, 6))
+
+        self.mk_btn(obar, "Batch Auto-Tune...", self.open_batch_autotune_dialog, "#593d18", "#7a5422").pack(side=tk.LEFT, padx=(0, 10))
 
         self.opt_info = tk.StringVar(
             value="Idle — Pick scope & method, click Start Optimize, then focus IL-2 & enable 8x/16x/32x time compression."
@@ -398,6 +414,9 @@ class FastLiveGraph:
         self.opt_cur_eval = 0
         self.opt_total_evals = 0
         self.opt_best_eval_idx = 0
+        self.last_telemetry_ts = time.time()
+        self.last_alert_ts = 0.0
+        self.stall_alert_sec = 45.0
 
         # Main split: Left = 60 FPS Canvas, Right = Sliders & Profiles
         main = tk.Frame(root, bg=BG)
@@ -1211,6 +1230,471 @@ class FastLiveGraph:
         filter_ent.focus_set()
         filter_ent.icursor("end")
 
+    def open_batch_autotune_dialog(self):
+        if self.opt_running:
+            self.opt_info.set("Stop current optimization first before opening Batch Auto-Tune.")
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Automated Batch Aircraft Tuner (Untuned Designation Series)")
+        dlg.configure(bg=BG)
+        dlg.geometry("820x660")
+        dlg.transient(self.root)
+
+        top_c = tk.Frame(dlg, bg=CARD_BG, padx=10, pady=8, highlightbackground="#2b3342", highlightthickness=1)
+        top_c.pack(fill=tk.X, padx=10, pady=(10, 6))
+
+        tk.Label(
+            top_c,
+            text="AUTOMATICALLY TUNE UNTUNED AIRCRAFT SERIES (SKIPS EXISTING .INI FILES · COPIES TO SAME SERIES)",
+            bg=CARD_BG, fg=WARN_COL, font=("Segoe UI", 8, "bold")
+        ).pack(anchor="w")
+
+        r1 = tk.Frame(top_c, bg=CARD_BG)
+        r1.pack(fill=tk.X, pady=(6, 4))
+
+        tk.Label(r1, text="Start Preset:", bg=CARD_BG, fg=TEXT_COL, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        slot_var = tk.StringVar(value=SLOT_NAMES[1])  # Default: Slot 1 (Bf-109)
+        sm = tk.OptionMenu(r1, slot_var, *SLOT_NAMES)
+        sm.config(bg="#1e3148", fg="#ffffff", activebackground="#2b4563", activeforeground="#ffffff",
+                  highlightthickness=0, relief=tk.FLAT, font=("Segoe UI", 8, "bold"), padx=6, pady=2)
+        sm["menu"].config(bg="#1e3148", fg="#ffffff", activebackground="#365068", activeforeground="#ffffff")
+        sm.pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(r1, text="Evals/Series:", bg=CARD_BG, fg=TEXT_COL, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        evals_var = tk.StringVar(value="30")
+        tk.Entry(
+            r1, textvariable=evals_var, width=5, bg="#0f131a", fg="#ffffff",
+            insertbackground="#ffffff", relief=tk.FLAT, font=("Consolas", 9, "bold"), justify="center"
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(r1, text="Sim Speed:", bg=CARD_BG, fg=TEXT_COL, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        spd_var = tk.StringVar(value="1024")
+        sp_m = tk.OptionMenu(r1, spd_var, "64", "256", "512", "1024", "4096")
+        sp_m.config(bg="#232c3b", fg="#ffffff", activebackground="#334057", activeforeground="#ffffff",
+                    highlightthickness=0, relief=tk.FLAT, font=("Consolas", 8, "bold"), padx=6, pady=2)
+        sp_m["menu"].config(bg="#232c3b", fg="#ffffff", activebackground="#365068", activeforeground="#ffffff")
+        sp_m.pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(r1, text="Restart/Planes:", bg=CARD_BG, fg=TEXT_COL, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        restart_var = tk.StringVar(value="70")
+        tk.Entry(
+            r1, textvariable=restart_var, width=4, bg="#0f131a", fg="#ffffff",
+            insertbackground="#ffffff", relief=tk.FLAT, font=("Consolas", 9, "bold"), justify="center"
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        fill_sib_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            r1, text="Auto-fill missing siblings", variable=fill_sib_var,
+            bg=CARD_BG, fg=TEXT_COL, selectcolor="#12151a",
+            activebackground=CARD_BG, activeforeground=TEXT_COL, font=("Segoe UI", 8)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        fast_sim_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            r1, text="Fast-Sim (Zero-Render)", variable=fast_sim_var,
+            bg=CARD_BG, fg="#81c784", selectcolor="#12151a",
+            activebackground=CARD_BG, activeforeground="#a5d6a7", font=("Segoe UI", 8, "bold")
+        ).pack(side=tk.LEFT)
+
+        r2 = tk.Frame(top_c, bg=CARD_BG)
+        r2.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(r2, text="Filter (optional):", bg=CARD_BG, fg=TEXT_COL, font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        flt_var = tk.StringVar(value="")
+        flt_ent = tk.Entry(
+            r2, textvariable=flt_var, bg="#0f131a", fg="#ffffff",
+            insertbackground="#ffffff", relief=tk.FLAT, font=("Consolas", 9, "bold")
+        )
+        flt_ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=2)
+
+        active_mod_only = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            r2, text="Active IL-2 module only", variable=active_mod_only,
+            bg=CARD_BG, fg=MUTED_COL, selectcolor="#12151a",
+            activebackground=CARD_BG, activeforeground=TEXT_COL, font=("Segoe UI", 8)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        include_existing_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            r2, text="Include existing .ini", variable=include_existing_var,
+            bg=CARD_BG, fg="#ffb74d", selectcolor="#12151a",
+            activebackground=CARD_BG, activeforeground="#ffb74d", font=("Segoe UI", 8, "bold")
+        ).pack(side=tk.LEFT)
+
+        stats_var = tk.StringVar(value="")
+        tk.Label(top_c, textvariable=stats_var, bg=CARD_BG, fg="#81c784", font=("Consolas", 8, "bold"), anchor="w").pack(fill=tk.X, pady=(4, 0))
+
+        # Queue preview listbox
+        mid = tk.Frame(dlg, bg=CARD_BG, padx=10, pady=8, highlightbackground="#2b3342", highlightthickness=1)
+        mid.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
+
+        q_hdr = tk.Frame(mid, bg=CARD_BG)
+        q_hdr.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            q_hdr, text="SERIES QUEUE (green = tuned · amber = skipped · live [eval/30] progress on active row)",
+            bg=CARD_BG, fg=ACCENT, font=("Segoe UI", 8, "bold")
+        ).pack(side=tk.LEFT)
+        skip_sel_btn = tk.Button(
+            q_hdr, text="Skip Selected", bg="#4a3818", fg="#ffd580",
+            activebackground="#664d22", activeforeground="#ffffff",
+            relief=tk.FLAT, padx=8, pady=1, font=("Segoe UI", 8, "bold"), cursor="hand2"
+        )
+        skip_sel_btn.pack(side=tk.RIGHT)
+
+        lb_wrap = tk.Frame(mid, bg="#0f131a", highlightbackground="#263244", highlightthickness=1)
+        lb_wrap.pack(fill=tk.BOTH, expand=True)
+        sb = tk.Scrollbar(lb_wrap, orient="vertical")
+        q_lb = tk.Listbox(
+            lb_wrap, bg="#0f131a", fg=TEXT_COL, selectbackground="#243b55", selectforeground="#ffffff",
+            selectmode=tk.EXTENDED, activestyle="none", highlightthickness=0, relief=tk.FLAT, font=("Consolas", 9), yscrollcommand=sb.set
+        )
+        sb.config(command=q_lb.yview)
+        q_lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Live 30-segment green eval progress bar
+        seg_canvas = tk.Canvas(mid, bg="#0f131a", height=24, highlightthickness=1, highlightbackground="#263244")
+        seg_canvas.pack(fill=tk.X, pady=(6, 0))
+        seg_state = {"done": 0, "total": 30, "label": "Idle — 0 / 30 evals"}
+
+        def _redraw_segments(ev=None):
+            w = max(120, seg_canvas.winfo_width() if ev is None else ev.width)
+            h = 24
+            seg_canvas.delete("all")
+            tot = max(1, int(seg_state["total"]))
+            done = max(0, min(tot, int(seg_state["done"])))
+            pad = 4
+            gap = 2 if tot <= 45 else 1
+            avail = max(20, w - pad * 2 - gap * (tot - 1))
+            sw = avail / float(tot)
+            for i in range(tot):
+                x0 = pad + i * (sw + gap)
+                x1 = x0 + sw
+                if i < done:
+                    fill_c = "#43a047"
+                    out_c = "#66bb6a"
+                elif i == done and self.opt_running and done < tot:
+                    fill_c = "#9e6b1e"
+                    out_c = "#ffb74d"
+                else:
+                    fill_c = "#1a212d"
+                    out_c = "#263244"
+                seg_canvas.create_rectangle(x0, 3, x1, h - 3, fill=fill_c, outline=out_c, width=1)
+            seg_canvas.create_text(
+                w / 2.0, h / 2.0, text=seg_state["label"],
+                fill="#ffffff", font=("Consolas", 8, "bold")
+            )
+
+        seg_canvas.bind("<Configure>", _redraw_segments)
+
+        # Bottom controls & status
+        bot = tk.Frame(dlg, bg=CARD_BG, padx=10, pady=8, highlightbackground="#2b3342", highlightthickness=1)
+        bot.pack(fill=tk.X, padx=10, pady=(0, 10))
+
+        log_var = tk.StringVar(value="Make sure IL-2 is currently in flight (any mission/QMB) before clicking Start Batch Auto-Tune.")
+        tk.Label(bot, textvariable=log_var, bg=CARD_BG, fg="#cfe8ff", font=("Consolas", 8), anchor="w", wraplength=780, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 3))
+
+        batch_eta_var = tk.StringVar(value="Batch ETA: --  |  Series ETA: --  |  Elapsed: --")
+        tk.Label(bot, textvariable=batch_eta_var, bg="#121822", fg=WARN_COL, font=("Consolas", 8, "bold"), padx=6, pady=2, anchor="w").pack(fill=tk.X, pady=(0, 6))
+
+        brow = tk.Frame(bot, bg=CARD_BG)
+        brow.pack(fill=tk.X)
+
+        state = {"tune_q": [], "fill_q": [], "row_status": {}}
+
+        def _format_queue_row(idx_1, item, status_tag="     ", extra=""):
+            preview = ", ".join(item["targets"][:4])
+            if len(item["targets"]) > 4:
+                preview += f" (+{len(item['targets']) - 4})"
+            return f"{idx_1:3d}. [{status_tag:^7}] {item['series']:<18} rep={item['rep']:<18} ({len(item['targets']):2d}) -> {preview}{extra}"
+
+        def _update_queue_row(idx_1, status_tag, fg_col, bg_col, extra=""):
+            pos = idx_1 - 1
+            tq_cur = state["tune_q"]
+            if pos < 0 or pos >= len(tq_cur):
+                return
+            try:
+                yview = q_lb.yview()
+                q_lb.delete(pos)
+                q_lb.insert(pos, _format_queue_row(idx_1, tq_cur[pos], status_tag, extra))
+                q_lb.itemconfig(pos, fg=fg_col, bg=bg_col)
+                q_lb.yview_moveto(yview[0])
+                q_lb.see(pos)
+            except Exception:
+                pass
+
+        def _refresh_queue(*_):
+            try:
+                min_ev = max(1, int(evals_var.get().strip()))
+            except Exception:
+                min_ev = 30
+            tq, fq, st = optmod.build_autotune_queue(
+                active_module_only=active_mod_only.get(),
+                filter_text=flt_var.get(),
+                min_evals=min_ev,
+                include_existing=include_existing_var.get(),
+            )
+            state["tune_q"] = tq
+            state["fill_q"] = fq
+            state["row_status"] = {}
+            fly_note = f"flyable={st['flyable_count']}" if st["flyable_known"] else "flyable=all air.ini (spawn in IL-2 once to filter AI-only)"
+            stats_var.set(
+                f"Module: {st['active_mod']} ({fly_note})  |  "
+                f"To Tune: {st['tune_series']} series ({st['tune_planes']} planes)  |  "
+                f"Sibling Auto-Fill: {st['fill_planes']} plane(s)"
+            )
+            q_lb.delete(0, "end")
+            for idx, item in enumerate(tq, start=1):
+                q_lb.insert("end", _format_queue_row(idx, item))
+            _redraw_segments()
+
+        def _start_batch():
+            if self.opt_running:
+                if self.opt_stop_event is not None:
+                    self.opt_stop_event.set()
+                log_var.set("Stopping batch auto-tuner after current eval...")
+                return
+            tq = list(state["tune_q"])
+            fq = list(state["fill_q"])
+            if not tq and not (fill_sib_var.get() and fq):
+                log_var.set("Nothing to tune — all matching aircraft series already have .ini files!")
+                return
+            try:
+                ev_n = max(4, min(500, int(evals_var.get().strip())))
+            except ValueError:
+                ev_n = 30
+                evals_var.set("30")
+            try:
+                sp_n = int(spd_var.get().strip())
+            except ValueError:
+                sp_n = 1024
+            try:
+                rst_n = max(0, int(restart_var.get().strip()))
+            except ValueError:
+                rst_n = 70
+                restart_var.set("70")
+
+            self.opt_stop_event = threading.Event()
+            self.opt_running = True
+            self.last_telemetry_ts = time.time()
+            self.last_alert_ts = 0.0
+            self.opt_btn.config(text="Stop Optimize", bg="#7a2626", activebackground="#9e3333")
+            start_btn.config(text="Stop Batch Auto-Tune", bg="#7a2626", activebackground="#9e3333")
+
+            scope = self.opt_scope.get()
+            method = self.opt_method.get()
+            chosen_slot = slot_var.get()
+            do_fill = fill_sib_var.get()
+
+            batch_start_ts = time.time()
+            series_start_ts = [batch_start_ts]
+            last_ev_ts = [batch_start_ts]
+            eval_dts = deque(maxlen=24)
+            series_dts = deque(maxlen=10)
+            cur_s_idx = [0]
+            total_s = len(tq)
+            seg_state["done"] = 0
+            seg_state["total"] = ev_n
+            seg_state["label"] = f"Starting — 0 / {ev_n} evals"
+            _redraw_segments()
+
+            def _update_batch_eta(ev_idx=0, ev_tot=ev_n):
+                now_t = time.time()
+                elapsed = max(0.0, now_t - batch_start_ts)
+                avg_ev = (sum(eval_dts) / len(eval_dts)) if eval_dts else 0.0
+                avg_ser = (sum(series_dts) / len(series_dts)) if series_dts else 0.0
+                rem_ev_cur = max(0, ev_tot - ev_idx)
+                rem_ser_after = max(0, total_s - max(1, cur_s_idx[0]))
+
+                ser_eta = (avg_ev * rem_ev_cur) if avg_ev > 0.0 else None
+                if avg_ser > 0.0:
+                    tot_eta = (ser_eta or 0.0) + avg_ser * rem_ser_after
+                    rate_str = f" ({self.fmt_duration(avg_ser)}/series)"
+                elif avg_ev > 0.0:
+                    est_ser = avg_ev * ev_tot + 3.0
+                    tot_eta = avg_ev * rem_ev_cur + est_ser * rem_ser_after
+                    rate_str = f" (~{avg_ev:.1f}s/eval)"
+                else:
+                    tot_eta = None
+                    rate_str = ""
+
+                txt = (
+                    f"Batch [{max(1, cur_s_idx[0])}/{total_s}] · Eval {ev_idx}/{ev_tot}  |  "
+                    f"Batch ETA: {self.fmt_duration(tot_eta)}{rate_str}  |  "
+                    f"Series ETA: {self.fmt_duration(ser_eta)}  |  Elapsed: {self.fmt_duration(elapsed)}"
+                )
+                try:
+                    batch_eta_var.set(txt)
+                except Exception:
+                    pass
+                self.opt_eta_var.set(txt)
+
+            def _on_status(msg):
+                self.last_telemetry_ts = time.time()
+                is_spawn = "] Spawning " in msg
+                is_skip = "] SKIP " in msg
+                if is_spawn or is_skip:
+                    try:
+                        cur_s_idx[0] = int(msg.split("[", 1)[1].split("/", 1)[0])
+                    except Exception:
+                        pass
+                if is_spawn:
+                    series_start_ts[0] = time.time()
+                    last_ev_ts[0] = time.time()
+                def _u():
+                    try:
+                        log_var.set(msg)
+                        if is_spawn and cur_s_idx[0] >= 1:
+                            item = state["tune_q"][cur_s_idx[0] - 1]
+                            seg_state["done"] = 0
+                            seg_state["total"] = ev_n
+                            seg_state["label"] = f"Spawning {item['rep']} ({item['series']}) — 0 / {ev_n}"
+                            _redraw_segments()
+                            _update_queue_row(cur_s_idx[0], f"0/{ev_n}", "#fff59d", "#2b2514")
+                        elif is_skip and cur_s_idx[0] >= 1:
+                            _update_queue_row(cur_s_idx[0], "SKIP", "#ffb74d", "#332214")
+                    except Exception:
+                        pass
+                    self.opt_info.set(msg)
+                    _update_batch_eta(0, ev_n)
+                self.root.after(0, _u)
+
+            def _on_ev_start(idx, total, params):
+                self.last_telemetry_ts = time.time()
+                if idx == 1:
+                    last_ev_ts[0] = time.time()
+                def _u():
+                    self.set_slider_params(params)
+                    if cur_s_idx[0] >= 1 and cur_s_idx[0] <= len(state["tune_q"]):
+                        item = state["tune_q"][cur_s_idx[0] - 1]
+                        seg_state["done"] = idx - 1
+                        seg_state["total"] = total
+                        seg_state["label"] = f"{item['rep']} ({item['series']}) — {idx - 1} / {total} evals"
+                        _redraw_segments()
+                        _update_queue_row(cur_s_idx[0], f"{idx - 1}/{total}", "#a5d6a7", "#172d20")
+                    _update_batch_eta(idx - 1, total)
+                self.root.after(0, _u)
+
+            def _on_ev_done(idx, total, cost, best_cost, base_cost, bd, best_bd, params, is_best):
+                now_t = time.time()
+                self.last_telemetry_ts = now_t
+                dt = now_t - last_ev_ts[0]
+                last_ev_ts[0] = now_t
+                if 0.05 < dt < 120.0:
+                    eval_dts.append(dt)
+                def _u():
+                    if is_best:
+                        self.update_best_markers(params)
+                    if cur_s_idx[0] >= 1 and cur_s_idx[0] <= len(state["tune_q"]):
+                        item = state["tune_q"][cur_s_idx[0] - 1]
+                        seg_state["done"] = idx
+                        seg_state["total"] = total
+                        seg_state["label"] = f"{item['rep']} ({item['series']}) — {idx} / {total} evals  (Best: {best_cost:.2f})"
+                        _redraw_segments()
+                        _update_queue_row(cur_s_idx[0], f"{idx}/{total}", "#a5d6a7", "#172d20")
+                    _update_batch_eta(idx, total)
+                    self.opt_best_var.set(
+                        f"★ BATCH BEST: {best_cost:.2f} (cur {cost:.2f}) | "
+                        f"Trk:{best_bd.get('track',0):.1f} Wob:{best_bd.get('wobble',0):.1f} "
+                        f"Pmp:{best_bd.get('pump',0):.1f} Bnk:{best_bd.get('bank',0):.1f}"
+                    )
+                self.root.after(0, _u)
+
+            def _on_series_done(s_idx, s_tot, skey, rep, written, best_c, best_bd):
+                self.last_telemetry_ts = time.time()
+                dt_s = time.time() - series_start_ts[0]
+                if 1.0 < dt_s < 1800.0:
+                    series_dts.append(dt_s)
+                cur_s_idx[0] = s_idx
+                def _u():
+                    self.known_plane_ids = []
+                    self.refresh_plane_dropdown()
+                    seg_state["done"] = ev_n
+                    seg_state["total"] = ev_n
+                    seg_state["label"] = f"✓ {rep} ({skey}) — {ev_n} / {ev_n} DONE (Best: {best_c:.2f})"
+                    _redraw_segments()
+                    _update_queue_row(s_idx, f"✓{ev_n}/{ev_n}", "#66bb6a", "#13331e", f"  [Best: {best_c:.2f}]")
+                    self.tune_status.set(f"Batch [{s_idx}/{s_tot}] {skey}: {len(written)} .ini saved (cost {best_c:.2f})")
+                    _update_batch_eta(ev_n, ev_n)
+                self.root.after(0, _u)
+
+            def _worker():
+                runner = optmod.BatchAutoTuner(
+                    tune_queue=tq,
+                    sibling_fill_queue=fq,
+                    fill_existing_siblings=do_fill,
+                    start_slot=chosen_slot,
+                    scope_name=scope,
+                    method=method,
+                    evals_per_series=ev_n,
+                    sim_speed=sp_n,
+                    restart_every=rst_n,
+                    fast_sim=fast_sim_var.get(),
+                    stop_event=self.opt_stop_event,
+                    on_status=_on_status,
+                    on_eval_start=_on_ev_start,
+                    on_eval_done=_on_ev_done,
+                    on_series_done=_on_series_done,
+                )
+                res = runner.run()
+
+                def _done():
+                    self.opt_running = False
+                    self.opt_btn.config(text="Start Optimize", bg="#1e5631", activebackground="#2b7a46")
+                    summary = (
+                        f"BATCH DONE! Tuned {res['tuned_series']} series ({res['tuned_planes']} planes), "
+                        f"auto-filled {res['filled_siblings']} siblings, skipped {len(res['skipped'])}."
+                    )
+                    self.opt_info.set(summary)
+                    try:
+                        log_var.set(summary)
+                        start_btn.config(text="Start Batch Auto-Tune", bg="#1e5631", activebackground="#2b7a46")
+                        _refresh_queue()
+                    except Exception:
+                        pass
+                self.root.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        start_btn = tk.Button(
+            brow, text="Start Batch Auto-Tune", command=_start_batch,
+            bg="#1e5631", fg="#ffffff", activebackground="#2b7a46", activeforeground="#ffffff",
+            relief=tk.FLAT, padx=14, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2"
+        )
+        start_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        tk.Button(
+            brow, text="Refresh Queue", command=_refresh_queue,
+            bg="#263849", fg="#ffffff", activebackground="#365068", activeforeground="#ffffff",
+            relief=tk.FLAT, padx=10, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2"
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        tk.Button(
+            brow, text="Close", command=dlg.destroy,
+            bg="#3b2c2c", fg="#ffffff", activebackground="#543d3d", activeforeground="#ffffff",
+            relief=tk.FLAT, padx=12, pady=6, font=("Segoe UI", 9, "bold"), cursor="hand2"
+        ).pack(side=tk.RIGHT)
+
+        def _skip_selected():
+            sel = list(q_lb.curselection())
+            if not sel:
+                return
+            for pos in sorted(sel, reverse=True):
+                if 0 <= pos < len(state["tune_q"]):
+                    state["tune_q"].pop(pos)
+            q_lb.delete(0, "end")
+            for idx, item in enumerate(state["tune_q"], start=1):
+                q_lb.insert("end", _format_queue_row(idx, item))
+            log_var.set(f"Skipped {len(sel)} selected series ({len(state['tune_q'])} remaining in queue).")
+
+        skip_sel_btn.config(command=_skip_selected)
+
+        flt_var.trace_add("write", _refresh_queue)
+        active_mod_only.trace_add("write", _refresh_queue)
+        include_existing_var.trace_add("write", _refresh_queue)
+        _refresh_queue()
+        flt_ent.focus_set()
+
     def load_initial_gains(self):
         self.load_plane_gains(self.active_plane_id, from_game=False)
 
@@ -1319,6 +1803,8 @@ class FastLiveGraph:
 
         self.opt_stop_event = threading.Event()
         self.opt_running = True
+        self.last_telemetry_ts = time.time()
+        self.last_alert_ts = 0.0
         self.opt_start_ts = time.time() + 3.0
         self.opt_last_eval_ts = self.opt_start_ts
         self.opt_eval_times.clear()
@@ -1371,6 +1857,9 @@ class FastLiveGraph:
                 )
             self.root.after(0, _ui)
 
+        use_fast = self.opt_fast_sim.get()
+        init_delay = 0.0 if use_fast else 3.0
+
         def _worker():
             opt = optmod.BlackBoxOptimizer(
                 base_params=base_params,
@@ -1378,10 +1867,11 @@ class FastLiveGraph:
                 scope_name=scope,
                 method=method,
                 max_evals=max_evals,
-                initial_delay_sec=3.0,
+                initial_delay_sec=init_delay,
                 stop_event=self.opt_stop_event,
                 on_eval_start=_on_start,
                 on_eval_done=_on_done,
+                fast_sim=use_fast,
             )
             best_p, best_c, best_bd = opt.run()
 
@@ -1554,28 +2044,40 @@ class FastLiveGraph:
                     aos_v = float(parts[idx["aos"]])
                     bank_v = float(parts[idx["r_err"]]) * 0.2 if "r_err" in idx else 0.0
 
+                tot_v = float(parts[idx["tot_err"]])
+                pe_v = float(parts[idx["p_err"]])
+                ye_v = float(parts[idx["y_err"]])
+                pr_v = float(parts[idx["p_rate"]])
+                yr_v = float(parts[idx["y_rate"]])
+                rr_v = float(parts[idx["r_rate"]])
+                el_v = float(parts[idx["elev"]])
+                ai_v = float(parts[idx["ail"]])
+                ru_v = float(parts[idx["rud"]])
+
                 b["t"].append(t_v)
-                b["tot"].append(float(parts[idx["tot_err"]]))
-                b["pe"].append(float(parts[idx["p_err"]]))
-                b["ye"].append(float(parts[idx["y_err"]]))
-                b["pr"].append(float(parts[idx["p_rate"]]))
-                b["yr"].append(float(parts[idx["y_rate"]]))
-                b["rr"].append(float(parts[idx["r_rate"]]))
+                b["tot"].append(tot_v)
+                b["pe"].append(pe_v)
+                b["ye"].append(ye_v)
+                b["pr"].append(pr_v)
+                b["yr"].append(yr_v)
+                b["rr"].append(rr_v)
                 b["aoa"].append(aoa_v)
                 b["crit"].append(crit_v)
                 b["aos"].append(aos_v)
                 b["bank"].append(bank_v)
-                b["el"].append(float(parts[idx["elev"]]))
-                b["ai"].append(float(parts[idx["ail"]]))
-                b["ru"].append(float(parts[idx["rud"]]))
+                b["el"].append(el_v)
+                b["ai"].append(ai_v)
+                b["ru"].append(ru_v)
                 added = True
             except (ValueError, KeyError):
                 continue
+        if added:
+            self.last_telemetry_ts = time.time()
         return added
 
     def redraw_lines(self):
         t_arr = self.buf["t"]
-        n = len(t_arr)
+        n = min(len(v) for v in self.buf.values()) if self.buf else 0
         if not self.canvas_ready or n < 2:
             return
 
@@ -1620,8 +2122,62 @@ class FastLiveGraph:
             f"Elev: {self.buf['el'][-1]:+.2f}  Ail: {self.buf['ai'][-1]:+.2f}  Rud: {self.buf['ru'][-1]:+.2f}"
         )
 
+    def send_attention_alert(self, title, message):
+        """Sends a native Windows notification, plays alert sound, and flashes the taskbar icon."""
+        try:
+            if winsound is not None:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+        try:
+            class FLASHWINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.c_uint),
+                    ("hwnd", ctypes.c_void_p),
+                    ("dwFlags", ctypes.c_uint),
+                    ("uCount", ctypes.c_uint),
+                    ("dwTimeout", ctypes.c_uint),
+                ]
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            fw = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x00000003 | 0x0000000C, 6, 0)
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(fw))
+        except Exception:
+            pass
+        try:
+            safe_t = title.replace("'", "''")
+            safe_m = message.replace("'", "''")
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "Add-Type -AssemblyName System.Drawing; "
+                "$n = New-Object System.Windows.Forms.NotifyIcon; "
+                "$n.Icon = [System.Drawing.SystemIcons]::Warning; "
+                "$n.Visible = $true; "
+                f"$n.ShowBalloonTip(8000, '{safe_t}', '{safe_m}', [System.Windows.Forms.ToolTipIcon]::Warning); "
+                "Start-Sleep -Seconds 9; $n.Dispose()"
+            )
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                creationflags=0x08000000,
+            )
+        except Exception:
+            pass
+
     def tick(self):
         self.poll_active_plane()
+
+        # Telemetry stall watchdog while optimizing / batch tuning
+        if self.opt_running:
+            now_t = time.time()
+            silent_s = now_t - self.last_telemetry_ts
+            if silent_s >= self.stall_alert_sec and (now_t - self.last_alert_ts) >= 90.0:
+                self.last_alert_ts = now_t
+                self.opt_info.set(
+                    f"⚠ NO TELEMETRY FOR {int(silent_s)}s — IL-2 may be paused, unfocused, or crashed! Check IL-2."
+                )
+                self.send_attention_alert(
+                    "IL-2 Mouse Aim — Attention Needed",
+                    f"No telemetry received for {int(silent_s)}s. IL-2 may have paused, stalled, or crashed."
+                )
 
         if self.pending_auto_apply > 0.0 and time.time() >= self.pending_auto_apply:
             self.pending_auto_apply = 0.0
